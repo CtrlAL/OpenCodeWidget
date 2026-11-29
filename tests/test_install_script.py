@@ -63,6 +63,82 @@ class InstallerSourceTests(unittest.TestCase):
         self.assertIn("Test-Path", self.source)
         self.assertRegex(self.source, r"(?is)Test-Path\s+\$Venv")
 
+    def test_copy_runtime_replaces_directories_without_nesting_or_stale_files(self) -> None:
+        match = re.search(
+            r"(?ms)^function Copy-Runtime \{.*?^\}",
+            self.source,
+        )
+        self.assertIsNotNone(match, "Copy-Runtime function missing")
+        copy_runtime = match.group(0)
+
+        with tempfile.TemporaryDirectory() as temp_name:
+            root = Path(temp_name)
+            source = root / "src"
+            install = root / "install"
+            (source / "assets").mkdir(parents=True)
+            (source / "plugin" / "src").mkdir(parents=True)
+            for name in ("widget.py", "start_widget.bat", "requirements.txt"):
+                (source / name).write_text(f"new-{name}", encoding="utf-8")
+            (source / "assets" / "icon.txt").write_text("new-icon", encoding="utf-8")
+            (source / "plugin" / "src" / "rpc.ts").write_text("new-rpc", encoding="utf-8")
+            (source / "plugin" / "package.json").write_text('{"name":"new"}', encoding="utf-8")
+
+            stale_plugin = install / "plugin"
+            (stale_plugin / "src").mkdir(parents=True)
+            (stale_plugin / "plugin" / "src").mkdir(parents=True)
+            (install / "assets").mkdir(parents=True)
+            (install / "widget.py").write_text("old-widget", encoding="utf-8")
+            (install / "start_widget.bat").write_text("old-bat", encoding="utf-8")
+            (install / "requirements.txt").write_text("old-req", encoding="utf-8")
+            (install / "assets" / "icon.txt").write_text("old-icon", encoding="utf-8")
+            (install / "assets" / "stale.txt").write_text("stale", encoding="utf-8")
+            (stale_plugin / "src" / "rpc.ts").write_text("old-rpc", encoding="utf-8")
+            (stale_plugin / "stale.txt").write_text("stale", encoding="utf-8")
+            (stale_plugin / "plugin" / "src" / "rpc.ts").write_text("nested-old", encoding="utf-8")
+
+            script = "\n".join(
+                [
+                    "$ErrorActionPreference = 'Stop'",
+                    "Set-StrictMode -Version Latest",
+                    f"$Source = '{source}'",
+                    f"$InstallDir = '{install}'",
+                    copy_runtime,
+                    "Copy-Runtime",
+                ]
+            )
+            command = [
+                shutil.which("pwsh") or shutil.which("powershell") or "pwsh",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                script,
+            ]
+            result = subprocess.run(
+                command,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, "Copy-Runtime failed")
+
+            self.assertEqual((install / "widget.py").read_text(encoding="utf-8"), "new-widget.py")
+            self.assertEqual(
+                (install / "plugin" / "src" / "rpc.ts").read_text(encoding="utf-8"),
+                "new-rpc",
+            )
+            self.assertFalse((install / "plugin" / "plugin").exists())
+            self.assertFalse((install / "plugin" / "stale.txt").exists())
+            self.assertFalse((install / "assets" / "stale.txt").exists())
+            self.assertEqual(
+                (install / "assets" / "icon.txt").read_text(encoding="utf-8"),
+                "new-icon",
+            )
+
     def test_restarts_service_and_announces_one_time_tui_restart(self) -> None:
         self.assertIn("opencode service restart", self.source)
         combined = " ".join(self.source.split()).lower()
@@ -101,6 +177,9 @@ class PluginConfigMergeTests(unittest.TestCase):
         self.config_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
     def run_installer(self, *extra: str) -> subprocess.CompletedProcess[str]:
+        return self.run_config_installer(self.config_path, *extra)
+
+    def run_config_installer(self, config: Path, *extra: str) -> subprocess.CompletedProcess[str]:
         command = [
             self.pwsh,
             "-NoProfile",
@@ -110,7 +189,7 @@ class PluginConfigMergeTests(unittest.TestCase):
             "-File",
             str(INSTALLER),
             "-ConfigPath",
-            str(self.config_path),
+            str(config),
             "-PluginPath",
             str(self.plugin_dir),
             "-ConfigOnly",
@@ -127,7 +206,10 @@ class PluginConfigMergeTests(unittest.TestCase):
         )
 
     def backups(self) -> list[Path]:
-        return sorted(self.root.glob(self.config_path.name + ".bak.*"))
+        return self.backups_for(self.config_path)
+
+    def backups_for(self, config: Path) -> list[Path]:
+        return sorted(self.root.glob(config.name + ".bak.*"))
 
     def test_merge_preserves_existing_plugins_and_other_settings(self) -> None:
         secret_marker = "__TEST_SECRET_DO_NOT_ECHO__"
@@ -185,46 +267,33 @@ class PluginConfigMergeTests(unittest.TestCase):
         self.assertTrue(plugin_entry_matches(created["plugins"][0], self.plugin_dir))
         self.assertEqual(self.backups(), [])
 
-    def test_jsonc_config_with_comments_is_backed_up_and_merged(self) -> None:
+    def test_jsonc_config_is_not_rewritten_or_backed_up(self) -> None:
         config = self.root / "opencode.jsonc"
         original = (
-            '{\n  // keep this comment in the backup\n  "plugins": ["existing-plugin"],\n}'
+            b'{\n  // keep this comment\n  "plugins": ["existing-plugin"],\n  "theme": "aurora"\n}'
         )
-        config.write_text(original, encoding="utf-8")
+        config.write_bytes(original)
 
-        result = subprocess.run(
-            [
-                self.pwsh,
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                str(INSTALLER),
-                "-ConfigPath",
-                str(config),
-                "-PluginPath",
-                str(self.plugin_dir),
-                "-ConfigOnly",
-            ],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=60,
-            check=False,
-        )
+        result = self.run_config_installer(config)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(config.read_bytes(), original)
+        self.assertEqual(self.backups_for(config), [])
 
-        backups = sorted(self.root.glob(config.name + ".bak.*"))
-        self.assertEqual(len(backups), 1)
-        self.assertEqual(backups[0].read_text(encoding="utf-8"), original)
-
-        merged = json.loads(config.read_text(encoding="utf-8"))
-        self.assertIn("existing-plugin", merged["plugins"])
-        self.assertTrue(
-            any(plugin_entry_matches(entry, self.plugin_dir) for entry in merged["plugins"])
+    def test_jsonc_config_warns_to_add_local_plugin_manually(self) -> None:
+        config = self.root / "opencode.jsonc"
+        config.write_text(
+            '{\n  // keep this comment\n  "plugins": ["existing-plugin"],\n  "theme": "aurora"\n}',
+            encoding="utf-8",
         )
+
+        result = self.run_config_installer(config)
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        self.assertRegex(output, r"(?i)automatic plugin registration.*skipped")
+        self.assertRegex(output, r"(?i)add the local plugin path manually")
+        self.assertIn(str(self.plugin_dir).replace("\\", "/"), output.replace("\\", "/"))
+        self.assertNotIn(str(config).replace("\\", "/"), output.replace("\\", "/"))
+        self.assertNotIn("already configured", output.lower())
 
 
 class LauncherTests(unittest.TestCase):

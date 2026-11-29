@@ -26,6 +26,7 @@ from typing import Any, Iterable
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 
 try:
     from PySide6.QtCore import (
@@ -578,6 +579,20 @@ class TuiRegistration:
 class NavigationChoice:
     registration: TuiRegistration | None
     reason: str
+
+
+@dataclass(frozen=True)
+class NavigationSnapshot:
+    """UI-thread-owned routing facts passed to the navigation worker."""
+
+    client: OpenCodeClient | None
+    server_url: str
+    session_id: str
+    directory: str
+    root_session_id: str
+    root_directory: str
+    title: str
+    request_id: str
 
 
 class RpcError(RuntimeError):
@@ -1652,8 +1667,8 @@ class AuroraWindow(QWidget):
                     if signals:
                         self._notify()
                 elif kind == "navigation":
-                    state, tui_pid, message = payload
-                    self._apply_navigation(state, tui_pid, message)
+                    snapshot, tui_pid, hwnd, message = payload
+                    self._apply_navigation(snapshot, tui_pid, hwnd, message)
                 elif kind == "connection" and not self.store.visible_rows():
                     self.connection_message = "Reconnecting…"
         except queue.Empty:
@@ -1737,8 +1752,19 @@ class AuroraWindow(QWidget):
             card.update(card.row, time.time(), 0)
 
     def focus_session(self, state: SessionState) -> None:
+        root = self._root_session(state)
+        snapshot = NavigationSnapshot(
+            client=self.clients.get(state.server_url),
+            server_url=state.server_url,
+            session_id=state.session_id,
+            directory=state.directory,
+            root_session_id=root.session_id,
+            root_directory=root.directory,
+            title=state.title,
+            request_id=uuid.uuid4().hex,
+        )
         threading.Thread(
-            target=self._navigate_to_session, args=(state,), daemon=True
+            target=self._navigate_to_session, args=(snapshot,), daemon=True
         ).start()
 
     def _root_session(self, state: SessionState) -> SessionState:
@@ -1752,76 +1778,85 @@ class AuroraWindow(QWidget):
             root = parent
         return root
 
-    def _navigate_to_session(self, state: SessionState) -> None:
-        client = self.clients.get(state.server_url)
+    def _queue_navigation(
+        self, snapshot: NavigationSnapshot, tui_pid: int | None, message: str
+    ) -> None:
+        window = resolve_terminal_window(snapshot.directory, snapshot.title)
+        hwnd = window.hwnd if window else 0
+        self.events.put(
+            ("navigation", snapshot.server_url, (snapshot, tui_pid, hwnd, message))
+        )
+
+    def _navigate_to_session(self, snapshot: NavigationSnapshot) -> None:
+        client = snapshot.client
         if client is None:
-            self.events.put(
-                ("navigation", state.server_url, (state, None, "Terminal not uniquely identified"))
+            self._queue_navigation(
+                snapshot, None, "Exact switch unavailable: service client missing"
             )
             return
         try:
             registrations = client.list_tuis()
         except RpcError:
-            self.events.put(
-                (
-                    "navigation",
-                    state.server_url,
-                    (state, None, "Exact switch unavailable: plugin not loaded"),
-                )
+            self._queue_navigation(
+                snapshot, None, "Exact switch unavailable: plugin not loaded"
             )
             return
 
-        root = self._root_session(state)
         choice = choose_tui_registration(
             registrations,
-            directory=state.directory or root.directory,
-            root_session_id=root.session_id,
-            session_id=state.session_id,
+            directory=snapshot.directory or snapshot.root_directory,
+            root_session_id=snapshot.root_session_id,
+            session_id=snapshot.session_id,
         )
         if choice.registration is None:
             message = (
-                "Multiple TUIs match; not switching"
+                "Exact switch unavailable: multiple TUIs match; not switching"
                 if choice.reason == "ambiguous"
-                else "No registered TUI for this project"
+                else "Exact switch unavailable: no registered TUI for this project"
             )
-            self.events.put(("navigation", state.server_url, (state, None, message)))
+            self._queue_navigation(snapshot, None, message)
             return
 
-        request_id = f"req_{int(time.time() * 1000)}_{os.getpid()}"
         try:
             client.select_session(
                 choice.registration.tui_instance_id,
-                state.session_id,
-                request_id,
+                snapshot.session_id,
+                snapshot.request_id,
             )
         except RpcError as error:
-            self.events.put(
-                (
-                    "navigation",
-                    state.server_url,
-                    (state, None, f"Session switch failed: {error.kind}"),
-                )
+            self._queue_navigation(
+                snapshot, None, f"Exact switch unavailable: {error.kind}"
             )
             return
+        window = choose_terminal_window(
+            list_processes(), list_windows(), choice.registration.pid
+        )
+        if window is None:
+            window = resolve_terminal_window(snapshot.directory, snapshot.title)
+        hwnd = window.hwnd if window else 0
         self.events.put(
-            ("navigation", state.server_url, (state, choice.registration.pid, ""))
+            (
+                "navigation",
+                snapshot.server_url,
+                (snapshot, choice.registration.pid, hwnd, ""),
+            )
         )
 
     def _apply_navigation(
-        self, state: SessionState, tui_pid: int | None, message: str
+        self,
+        snapshot: NavigationSnapshot,
+        tui_pid: int | None,
+        hwnd: int,
+        message: str,
     ) -> None:
-        if tui_pid is not None:
-            window = choose_terminal_window(list_processes(), list_windows(), tui_pid)
-            if window is None:
-                window = resolve_terminal_window(state.directory, state.title)
-            if window:
-                activate_window(window.hwnd)
-            self._show_transient("Switched to exact session")
-            return
-        window = resolve_terminal_window(state.directory, state.title)
-        if window:
-            activate_window(window.hwnd)
-        self._show_transient(message or "Terminal not uniquely identified")
+        if hwnd:
+            activate_window(hwnd)
+        fallback_message = (
+            message or "Exact switch unavailable; terminal not uniquely identified"
+        )
+        self._show_transient(
+            "Switched to exact session" if tui_pid is not None else fallback_message
+        )
 
     def _show_transient(self, message: str) -> None:
         self.transient_message = message

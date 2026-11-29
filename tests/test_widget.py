@@ -1,9 +1,15 @@
 import base64
+import dataclasses
 import json
+import os
 import time
 import unittest
+import uuid
+from unittest import mock
 
-import widget
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import widget  # noqa: E402
 
 
 class ProtocolTests(unittest.TestCase):
@@ -403,6 +409,173 @@ class NavigationTests(unittest.TestCase):
         )
         self.assertEqual(choice.reason, "no_tui")
         self.assertIsNone(choice.registration)
+
+
+class NavigationThreadingTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        from PySide6.QtWidgets import QApplication
+
+        cls.app = QApplication.instance() or QApplication([])
+        cls.app.setQuitOnLastWindowClosed(False)
+
+    def setUp(self) -> None:
+        self.window = widget.AuroraWindow(autostart=False)
+        self.server = "http://127.0.0.1:28894"
+        self.root = widget.SessionState(
+            server_url=self.server,
+            session_id="ses_root",
+            title="Root session",
+            directory=r"F:\Projects\Alpha",
+        )
+        self.child = widget.SessionState(
+            server_url=self.server,
+            session_id="ses_child",
+            title="Worker",
+            directory=r"F:\Projects\Alpha",
+            parent_id="ses_root",
+        )
+        self.window.store._sessions[(self.server, "ses_root")] = self.root
+        self.window.store._sessions[(self.server, "ses_child")] = self.child
+        self.client = widget.OpenCodeClient(
+            widget.ServiceEndpoint(self.server, "secret")
+        )
+        self.window.clients[self.server] = self.client
+
+    def tearDown(self) -> None:
+        self.window.close()
+
+    def _captured_snapshot(self) -> object:
+        captured = []
+
+        class FakeThread:
+            def __init__(self, *, target, args, daemon):
+                captured.append((target, args, daemon))
+
+            def start(self):
+                return None
+
+        with mock.patch.object(widget.threading, "Thread", FakeThread):
+            self.window.focus_session(self.child)
+        self.assertEqual(len(captured), 1)
+        target, args, daemon = captured[0]
+        self.assertIs(target.__func__, widget.AuroraWindow._navigate_to_session)
+        self.assertIs(target.__self__, self.window)
+        self.assertTrue(daemon)
+        self.assertEqual(len(args), 1)
+        return args[0]
+
+    def test_focus_session_captures_immutable_routing_snapshot(self) -> None:
+        snapshot = self._captured_snapshot()
+        self.assertIsInstance(snapshot, widget.NavigationSnapshot)
+        self.assertIs(snapshot.client, self.client)
+        self.assertEqual(snapshot.server_url, self.server)
+        self.assertEqual(snapshot.session_id, "ses_child")
+        self.assertEqual(snapshot.directory, r"F:\Projects\Alpha")
+        self.assertEqual(snapshot.root_session_id, "ses_root")
+        self.assertEqual(snapshot.root_directory, r"F:\Projects\Alpha")
+        self.assertEqual(snapshot.title, "Worker")
+        self.assertEqual(uuid.UUID(snapshot.request_id).version, 4)
+        self.assertFalse(hasattr(snapshot, "store"))
+        self.assertFalse(
+            any(
+                isinstance(value, widget.SessionState)
+                for value in vars(snapshot).values()
+            )
+        )
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            snapshot.request_id = "req_override"
+
+    def test_rapid_focus_sessions_get_distinct_uuid_request_ids(self) -> None:
+        ids = [self._captured_snapshot().request_id for _ in range(25)]
+        self.assertEqual(len(set(ids)), len(ids))
+        self.assertTrue(all(uuid.UUID(value).version == 4 for value in ids))
+
+    def test_worker_uses_snapshot_without_touching_store_or_clients(self) -> None:
+        snapshot = self._captured_snapshot()
+        client = mock.Mock()
+        client.list_tuis.return_value = [
+            widget.TuiRegistration("tui_a", 4242, r"F:\Projects\Alpha", "ses_root")
+        ]
+        snapshot = dataclasses.replace(snapshot, client=client)
+
+        class ExplodingState:
+            def __getattr__(self, name):
+                raise AssertionError(f"worker touched UI state: {name}")
+
+        self.window.store = ExplodingState()
+        self.window.clients = ExplodingState()
+        processes = [
+            widget.ProcessInfo(4242, 30, "opencode.exe", ""),
+            widget.ProcessInfo(30, 1, "WindowsTerminal.exe", ""),
+        ]
+        windows = [widget.WindowInfo(99, 30, "Alpha - Windows Terminal")]
+        with (
+            mock.patch.object(widget, "list_processes", return_value=processes),
+            mock.patch.object(widget, "list_windows", return_value=windows),
+            mock.patch.object(widget, "resolve_terminal_window") as resolve,
+        ):
+            self.window._navigate_to_session(snapshot)
+
+        client.select_session.assert_called_once_with(
+            "tui_a", "ses_child", snapshot.request_id
+        )
+        resolve.assert_not_called()
+        self.assertEqual(
+            self.window.events.get_nowait(),
+            ("navigation", self.server, (snapshot, 4242, 99, "")),
+        )
+
+    def test_worker_falls_back_when_exact_switch_unavailable(self) -> None:
+        snapshot = self._captured_snapshot()
+        client = mock.Mock()
+        client.list_tuis.side_effect = widget.RpcError("plugin_unavailable")
+        snapshot = dataclasses.replace(snapshot, client=client)
+        fallback = widget.WindowInfo(77, 30, "Alpha - Windows Terminal")
+        with mock.patch.object(
+            widget, "resolve_terminal_window", return_value=fallback
+        ) as resolve:
+            self.window._navigate_to_session(snapshot)
+
+        resolve.assert_called_once_with(r"F:\Projects\Alpha", "Worker")
+        _, server_url, payload = self.window.events.get_nowait()
+        _, tui_pid, hwnd, message = payload
+        self.assertEqual(server_url, self.server)
+        self.assertIsNone(tui_pid)
+        self.assertEqual(hwnd, 77)
+        self.assertIn("Exact switch unavailable", message)
+        self.assertNotIn("Alpha", message)
+
+    def test_apply_navigation_only_activates_the_queued_hwnd(self) -> None:
+        snapshot = self._captured_snapshot()
+        with (
+            mock.patch.object(widget, "list_processes") as processes,
+            mock.patch.object(widget, "resolve_terminal_window") as resolve,
+            mock.patch.object(widget, "activate_window") as activate,
+            mock.patch.object(self.window, "_show_transient") as show,
+        ):
+            self.window._apply_navigation(snapshot, 4242, 99, "")
+
+        processes.assert_not_called()
+        resolve.assert_not_called()
+        activate.assert_called_once_with(99)
+        show.assert_called_once_with("Switched to exact session")
+
+    def test_apply_navigation_reports_fallback_without_exact_switch(self) -> None:
+        snapshot = self._captured_snapshot()
+        message = "Exact switch unavailable: plugin not loaded"
+        with (
+            mock.patch.object(widget, "list_processes") as processes,
+            mock.patch.object(widget, "resolve_terminal_window") as resolve,
+            mock.patch.object(widget, "activate_window") as activate,
+            mock.patch.object(self.window, "_show_transient") as show,
+        ):
+            self.window._apply_navigation(snapshot, None, 77, message)
+
+        processes.assert_not_called()
+        resolve.assert_not_called()
+        activate.assert_called_once_with(77)
+        show.assert_called_once_with(message)
 
 
 if __name__ == "__main__":

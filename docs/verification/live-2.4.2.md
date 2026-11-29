@@ -3,11 +3,13 @@
 ## Completed evidence
 
 - `widget.py --probe` discovers the running authenticated service. Before the
-  service restart it reported 2.4.2; the installed-runtime probe after restart
-  reported 2.4.3.
-- Python suite with headless Qt: 57 tests, all passing.
+  service restart it reported 2.4.2; after the restart it reported 2.4.3.
+- Python suite with headless Qt: 65 tests, all passing.
 - Plugin suite: `npm test --prefix plugin`: 23 tests, all passing.
 - `python -m py_compile widget.py` and `git diff --check`: clean.
+- GPT review was unavailable due exhausted account quota; the user explicitly
+  approved substituting Big Pickle. Final Big Pickle review: PASS, no blocking
+  issues after the JSONC and threading fixes.
 - Plugin dependency installed as `@opencode/plugin` 2.4.2; its exports
   (`@opencode/plugin/tui`, `@opencode/plugin/rpc`) and the v2.4.2 docs confirm
   the API shape used by the plugin halves.
@@ -23,24 +25,42 @@
 - Python RPC error parsing now accepts OpenCode's tagged top-level
   `RpcError`/`RpcInternalError` shape as well as nested errors, and
   `select_session` requires explicit `acknowledged: true`.
+- A repeat-install defect left a stale top-level plugin and created a nested
+  `plugin\plugin`. Fixed by removing each runtime directory before copying it;
+  a TDD test asserts no nesting and no stale files. After reinstall, the
+  installed `rpc.ts` contains `sessionDirectory`, not `locationDirectory`, and
+  no nested plugin directory exists.
+- Automatic plugin registration now skips `.jsonc` configs instead of stripping
+  comments or failing to parse them; the user gets a manual-registration
+  message and the config bytes are unchanged. Plain JSON merging remains
+  idempotent with backups.
+- Navigation now captures an immutable UI-thread snapshot, uses UUID4 request
+  IDs, and performs process/window enumeration in the worker thread. The Qt
+  thread only activates the resolved HWND and shows the transient message.
 
-## Blocked evidence
+## Live exact-navigation evidence
 
-Live TUI route verification is still **not complete**. The isolated service on
-port 28999 and the HTTP probe were cancelled by repeated harness server
-restarts before a response was recorded. The main OpenCode service and the
-user's existing TUI were deliberately not restarted, to avoid interrupting the
-active session. GPT final review was attempted twice and both attempts failed
-with `ChatGPT usage limit reached`; an independent Big Pickle review was used
-instead.
+With explicit user permission, the service was restarted once and a second TUI
+was opened in the same project (the active TUI was left running). Only routing
+metadata was read; no prompts, responses, tool payloads, full paths, secrets, or
+environment values were captured.
 
-## Required next action (stable shell)
+1. `listTuis` returned two registrations. The verification TUI had PID 26588
+   and a current session ending in `6yWSGU2U`.
+2. A completed child session ending in `GXcpxidF` with a matching session
+   directory was selected from `/api/session`.
+3. `selectSession` returned `acknowledged: true`. `listTuis` then showed the
+   same PID 26588 with `currentSessionID` exactly equal to that child, and the
+   route verification succeeded.
+4. `selectSession` was called again to restore the original session. It
+   returned `acknowledged: true`, route verification succeeded, and the final
+   `listTuis` showed PID 26588 back at the original session ending in
+   `6yWSGU2U`. The pre-existing TUI also remained at that session.
 
-1. Run `opencode service restart`, then restart one TUI once.
-2. `POST /api/rpc/aurora-navigation/listTuis` and confirm one registration.
-3. Identify an active child session with a `parentID`.
-4. Call `selectSession` with that child ID and the registered `tuiInstanceID`.
-5. Call `listTuis` again and confirm `currentSessionID` is exactly that child
-   while the TUI PID is unchanged.
+This confirms exact child-session navigation in an already running TUI, with
+acknowledgement and unchanged terminal PID.
 
-Capture only routing metadata; no prompts, tool output, or full paths.
+After the threading/installer fixes, the runtime was reinstalled and the same
+check was repeated from the installed venv: the selected child was acknowledged,
+the route was exact, the TUI PID stayed 26588, and the original session was
+restored with `session_exact: true`. Only routing metadata was recorded.

@@ -12,6 +12,8 @@ param(
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
 
+$script:ManualPluginRegistrationSkipped = $false
+
 $InstallDir = Join-Path $ConfigRoot "widget"
 $PluginDir = if ([string]::IsNullOrWhiteSpace($PluginPath)) {
     Join-Path $InstallDir "plugin"
@@ -75,6 +77,12 @@ function Add-LocalPlugin($ConfigObject, [string] $Spec) {
 function Merge-PluginConfig {
     $path = Get-ConfigFile
     $spec = [System.IO.Path]::GetFullPath($PluginDir).Replace('\', '/')
+    if ($path.EndsWith(".jsonc", [System.StringComparison]::OrdinalIgnoreCase)) {
+        $script:ManualPluginRegistrationSkipped = $true
+        Write-Warning "Automatic plugin registration is skipped for .jsonc configs because comments and formatting would be lost. Add the local plugin path manually: $spec"
+        return $false
+    }
+
     $hadFile = Test-Path $path
     $original = ""
     if ($hadFile) {
@@ -116,7 +124,11 @@ function Copy-Runtime {
     foreach ($directory in @("assets", "plugin")) {
         $from = Join-Path $Source $directory
         if (Test-Path $from) {
-            Copy-Item -LiteralPath $from -Destination (Join-Path $InstallDir $directory) -Recurse -Force
+            $to = Join-Path $InstallDir $directory
+            if (Test-Path $to) {
+                Remove-Item -LiteralPath $to -Recurse -Force
+            }
+            Copy-Item -LiteralPath $from -Destination $to -Recurse -Force
         }
     }
 }
@@ -167,7 +179,7 @@ Restart-OpenCodeService
 Write-Host "Aurora widget installed in $InstallDir"
 if ($configChanged) {
     Write-Host "Added the local Aurora plugin to OpenCode; a timestamped backup of the config was kept."
-} else {
+} elseif (-not $script:ManualPluginRegistrationSkipped) {
     Write-Host "The local Aurora plugin was already configured."
 }
 Write-Host "Existing OpenCode TUIs must be restarted once to load the TUI plugin."
