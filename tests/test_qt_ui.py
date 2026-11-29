@@ -1,0 +1,235 @@
+"""Offscreen Qt tests for the Aurora Compact presentation layer."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import os
+from pathlib import Path
+import time
+import unittest
+from unittest import mock
+from xml.etree import ElementTree
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtCore import QByteArray, QEasingCurve, QSize, Qt  # noqa: E402
+from PySide6.QtGui import QImage  # noqa: E402
+from PySide6.QtSvg import QSvgRenderer  # noqa: E402
+from PySide6.QtWidgets import QApplication, QLabel  # noqa: E402
+
+import widget  # noqa: E402
+
+
+ROOT = Path(__file__).resolve().parent.parent
+ICONS = ROOT / "assets" / "icons"
+EXPECTED_ICONS = (
+    "logo-flow",
+    "volume-2",
+    "volume-x",
+    "x",
+    "check",
+    "triangle-alert",
+    "terminal",
+)
+
+
+class QtTestCase(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.app = QApplication.instance() or QApplication([])
+        cls.app.setQuitOnLastWindowClosed(False)
+
+    def make_row(self, session_id: str, depth: int = 0) -> widget.DisplayRow:
+        state = widget.SessionState(
+            server_url="http://127.0.0.1:28894",
+            session_id=session_id,
+            title=f"Session {session_id}",
+            directory=r"F:\Projects\Alpha",
+            active=True,
+            run_started=time.time(),
+        )
+        return widget.DisplayRow(state, depth)
+
+
+class SvgAssetTests(QtTestCase):
+    def test_every_expected_icon_is_valid_current_color_24px_svg(self) -> None:
+        for name in EXPECTED_ICONS:
+            with self.subTest(icon=name):
+                path = ICONS / f"{name}.svg"
+                self.assertTrue(path.exists(), f"missing {path}")
+                text = path.read_text(encoding="utf-8")
+                root = ElementTree.fromstring(text)
+                self.assertEqual(root.tag.rsplit("}", 1)[-1], "svg")
+                self.assertEqual(root.attrib.get("viewBox"), "0 0 24 24")
+                self.assertIn("currentColor", text)
+                self.assertIn('stroke-width="1.75"', text)
+                self.assertFalse(
+                    any(ord(char) >= 0x1F000 for char in text),
+                    f"{name}.svg contains an emoji",
+                )
+                renderer = QSvgRenderer(
+                    QByteArray(text.replace("currentColor", "#8B7CF6").encode("utf-8"))
+                )
+                self.assertTrue(renderer.isValid(), f"{name}.svg failed to render")
+                self.assertEqual(renderer.defaultSize(), QSize(24, 24))
+
+    def test_svg_icon_uses_requested_color_and_size(self) -> None:
+        icon = widget.SvgIcon("check", color="#4FD1C5", size=24)
+        self.assertTrue(icon.renderer.isValid())
+        self.assertEqual(icon.sizeHint(), QSize(24, 24))
+        self.assertIn("#4FD1C5", icon.svg_text())
+        self.assertNotIn("currentColor", icon.svg_text())
+
+    def test_svg_icon_can_paint_into_an_image(self) -> None:
+        icon = widget.SvgIcon("terminal", color="#ECECF1", size=24)
+        image = QImage(24, 24, QImage.Format_ARGB32)
+        image.fill(0)
+        icon.render_into(image)
+        self.assertTrue(
+            any(image.pixel(x, y) != 0 for x in range(24) for y in range(24))
+        )
+
+
+class StatusVisualTests(QtTestCase):
+    def test_status_visual_maps_state_to_icon_glyph_and_animation(self) -> None:
+        busy = widget.indicator_visual("busy")
+        self.assertTrue(busy.animated)
+        self.assertEqual(busy.icon, "")
+        self.assertEqual(widget.indicator_visual("idle").icon, "check")
+        self.assertEqual(widget.indicator_visual("permission").icon, "triangle-alert")
+        self.assertEqual(widget.indicator_visual("retry").icon, "triangle-alert")
+        self.assertEqual(widget.indicator_visual("error").icon, "x")
+
+    def test_legacy_symbols_remain_available_for_compatibility(self) -> None:
+        self.assertEqual(widget.indicator_visual("idle").symbol, "✓")
+        self.assertEqual(widget.indicator_visual("permission").symbol, "!")
+        self.assertEqual(widget.indicator_visual("error").symbol, "×")
+
+
+class StatusRingTests(QtTestCase):
+    def test_ring_is_28px_and_uses_required_animation_timings(self) -> None:
+        ring = widget.StatusRing(size=28)
+        self.assertEqual(ring.sizeHint(), QSize(28, 28))
+        self.assertEqual(ring.orbit.duration(), 1100)
+        self.assertEqual(ring.pulse.duration(), 1800)
+        self.assertEqual(ring.orbit.easingCurve().type(), QEasingCurve.Linear)
+        self.assertEqual(ring.pulse.easingCurve().type(), QEasingCurve.InOutSine)
+        self.assertEqual(ring.orbit.loopCount(), -1)
+        self.assertEqual(ring.pulse.loopCount(), -1)
+
+    def test_status_change_starts_and_stops_only_busy_animation(self) -> None:
+        ring = widget.StatusRing()
+        ring.set_status("busy")
+        self.assertEqual(ring.status, "busy")
+        self.assertEqual(ring.orbit.state(), widget.QVariantAnimation.Running)
+        ring.set_status("permission")
+        self.assertEqual(ring.status, "permission")
+        self.assertNotEqual(ring.orbit.state(), widget.QVariantAnimation.Running)
+
+    def test_ring_animations_are_independent(self) -> None:
+        first = widget.StatusRing()
+        second = widget.StatusRing()
+        first.set_status("busy")
+        second.set_status("busy")
+        first.orbit.setCurrentTime(275)
+        self.assertNotEqual(first.angle, second.angle)
+
+
+class SessionCardTests(QtTestCase):
+    def test_card_is_52px_and_reuses_its_status_ring(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        row = self.make_row("ses_a")
+        card = widget.SessionCard(window, row)
+        self.assertEqual(card.sizeHint().height(), 52)
+        self.assertIsInstance(card.indicator, widget.StatusRing)
+        self.assertEqual(card.indicator.sizeHint(), QSize(28, 28))
+        original = (card.name_label, card.detail_label, card.timer_label, card.indicator)
+        card.update(row, time.time(), 0)
+        self.assertEqual(
+            (card.name_label, card.detail_label, card.timer_label, card.indicator),
+            original,
+        )
+        window.close()
+
+    def test_animation_frame_does_not_update_session_cards(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        row = self.make_row("ses_busy")
+        card = widget.SessionCard(window, row)
+        card.indicator.set_status("busy")
+        with mock.patch.object(card, "update", wraps=card.update) as update:
+            card.indicator.orbit.setCurrentTime(275)
+            self.app.processEvents()
+            self.assertEqual(update.call_count, 0)
+        window.close()
+
+
+class AuroraWindowTests(QtTestCase):
+    def test_window_is_390px_frameless_and_topmost(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        self.assertEqual(window.width(), 390)
+        self.assertTrue(window.windowFlags() & Qt.FramelessWindowHint)
+        self.assertTrue(window.windowFlags() & Qt.WindowStaysOnTopHint)
+        window.close()
+
+    def test_header_uses_svg_icons_instead_of_emoji(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        self.assertIsInstance(window.mute_icon, widget.SvgIcon)
+        self.assertIsInstance(window.close_icon, widget.SvgIcon)
+        self.assertIn("volume-2", window.mute_icon.name)
+        self.assertIn("x", window.close_icon.name)
+        for label in window.findChildren(QLabel):
+            self.assertNotIn("🔔", label.text())
+            self.assertNotIn("🔕", label.text())
+        window.close()
+
+    def test_sync_rows_reuses_cards_by_session_key(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        first = self.make_row("ses_a")
+        second = self.make_row("ses_b")
+        third = self.make_row("ses_c")
+        window.sync_rows([first, second])
+        key_a = ("http://127.0.0.1:28894", "ses_a")
+        key_b = ("http://127.0.0.1:28894", "ses_b")
+        key_c = ("http://127.0.0.1:28894", "ses_c")
+        card_b = window.cards[key_b]
+
+        reconciliation = window.sync_rows([second, third])
+
+        self.assertNotIn(key_a, window.cards)
+        self.assertIs(window.cards[key_b], card_b)
+        self.assertIn(key_c, window.cards)
+        self.assertEqual(reconciliation.reused, (key_b,))
+        self.assertEqual(reconciliation.added, (key_c,))
+        self.assertEqual(window.card_order, (key_b, key_c))
+        window.close()
+
+    def test_reordering_rows_keeps_existing_card_objects(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        first = self.make_row("ses_a")
+        second = self.make_row("ses_b")
+        window.sync_rows([first, second])
+        key_a = ("http://127.0.0.1:28894", "ses_a")
+        key_b = ("http://127.0.0.1:28894", "ses_b")
+        card_a = window.cards[key_a]
+        card_b = window.cards[key_b]
+        window.sync_rows([second, first])
+        self.assertIs(window.cards[key_a], card_a)
+        self.assertIs(window.cards[key_b], card_b)
+        self.assertEqual(window.card_order, (key_b, key_a))
+        window.close()
+
+    def test_cli_probe_and_dump_state_remain_available(self) -> None:
+        with mock.patch.object(widget, "discover_services", return_value=[]):
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                self.assertEqual(widget.main(["--probe"]), 1)
+            self.assertIn("No authenticated OpenCode servers found", stdout.getvalue())
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                self.assertEqual(widget.main(["--dump-state"]), 1)
+            self.assertEqual(stdout.getvalue().strip(), "[]")
+
+
+if __name__ == "__main__":
+    unittest.main()

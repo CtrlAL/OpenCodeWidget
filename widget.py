@@ -1,8 +1,9 @@
-"""Minimal Windows desktop widget for monitoring OpenCode sessions.
+"""Aurora Compact desktop widget for monitoring OpenCode sessions.
 
-The runtime intentionally depends only on the Python standard library.  Event
-payloads are reduced to identifiers, statuses and tool names as soon as they
-enter the process; prompts, tool arguments and tool output are never retained.
+The Qt presentation is intentionally separate from the privacy-reduced state
+reducer.  Event payloads are reduced to identifiers, statuses and tool names as
+soon as they enter the process; prompts, tool arguments and tool output are
+never retained.
 """
 
 from __future__ import annotations
@@ -27,11 +28,28 @@ import urllib.parse
 import urllib.request
 
 try:
-    import tkinter as tk
-    from tkinter import font as tkfont
-except ImportError:  # pragma: no cover - Windows Python normally includes Tk
-    tk = None
-    tkfont = None
+    from PySide6.QtCore import (
+        QByteArray,
+        QEasingCurve,
+        QEvent,
+        QRectF,
+        QSize,
+        Qt,
+        QTimer,
+        QVariantAnimation,
+    )
+    from PySide6.QtGui import QBrush, QColor, QPainter, QPen
+    from PySide6.QtSvg import QSvgRenderer
+    from PySide6.QtWidgets import (
+        QApplication,
+        QFrame,
+        QHBoxLayout,
+        QLabel,
+        QVBoxLayout,
+        QWidget,
+    )
+except ImportError as exc:  # pragma: no cover - requirements.txt installs PySide6
+    raise RuntimeError("PySide6 is required; install requirements.txt") from exc
 
 try:
     import winsound
@@ -47,6 +65,19 @@ TEXT = "#ececf1"
 MUTED_TEXT = "#92929c"
 HOVER = "#29292f"
 FLASH = "#3a3521"
+AURORA_BACKGROUND = "#13131A"
+AURORA_PANEL = "#1B1B25"
+AURORA_BORDER = "#2E2E3D"
+AURORA_TEXT = "#ECECF1"
+AURORA_MUTED = "#9A9AAE"
+AURORA_HOVER = "#252533"
+AURORA_FLASH = "#20303A"
+AURORA_VIOLET = "#8B7CF6"
+AURORA_TEAL = "#4FD1C5"
+ICON_DIR = Path(__file__).resolve().parent / "assets" / "icons"
+ICON_SIZE = 24
+RING_SIZE = 28
+CARD_HEIGHT = 52
 STATUS_COLORS = {
     "busy": "#56d77a",
     "permission": "#e7b955",
@@ -137,19 +168,30 @@ class IndicatorVisual:
     color: str
     symbol: str
     animated: bool
+    icon: str = ""
 
 
 def indicator_visual(status: str) -> IndicatorVisual:
+    # ``symbol`` is retained for callers that predate the Qt presentation.
+    # Qt paints these states with SVG glyphs instead so they never depend on
+    # color alone, and never uses emoji.
     symbols = {
         "idle": "✓",
         "permission": "!",
         "retry": "!",
         "error": "×",
     }
+    icons = {
+        "idle": "check",
+        "permission": "triangle-alert",
+        "retry": "triangle-alert",
+        "error": "x",
+    }
     return IndicatorVisual(
-        STATUS_COLORS.get(status, MUTED_TEXT),
+        STATUS_COLORS.get(status, AURORA_MUTED),
         symbols.get(status, ""),
         status == "busy",
+        icons.get(status, ""),
     )
 
 
@@ -297,6 +339,9 @@ class SessionStore:
 
     def get(self, server_url: str, session_id: str) -> SessionState:
         return self._sessions[(server_url, session_id)]
+
+    def find(self, server_url: str, session_id: str) -> SessionState | None:
+        return self._sessions.get((server_url, session_id))
 
     def _ensure(self, server_url: str, session_id: str) -> SessionState:
         key = (server_url, session_id)
@@ -519,6 +564,104 @@ class ServiceEndpoint:
     version: str = ""
 
 
+@dataclass(frozen=True)
+class TuiRegistration:
+    """Routing metadata reported by one running TUI. Never conversation data."""
+
+    tui_instance_id: str
+    pid: int
+    directory: str
+    current_session_id: str | None = None
+
+
+@dataclass(frozen=True)
+class NavigationChoice:
+    registration: TuiRegistration | None
+    reason: str
+
+
+class RpcError(RuntimeError):
+    """A typed plugin failure whose message never echoes server payload text."""
+
+    def __init__(self, kind: str) -> None:
+        super().__init__(f"OpenCode RPC failed: {kind}")
+        self.kind = kind
+
+
+def _rpc_error_kind(value: Any) -> str:
+    if isinstance(value, dict):
+        error = value.get("error")
+        if isinstance(error, dict) and isinstance(error.get("type"), str):
+            return error["type"]
+        if isinstance(error, str) and error:
+            return error
+        # OpenCode v2 serializes plugin RPC failures as tagged top-level errors.
+        if value.get("_tag") in {"RpcError", "RpcInternalError"}:
+            kind = value.get("type")
+            if isinstance(kind, str) and kind:
+                return kind
+    return "unknown_error"
+
+
+def parse_tui_registrations(value: Any) -> list[TuiRegistration]:
+    raw_items = value.get("tuis") if isinstance(value, dict) else value
+    if not isinstance(raw_items, list):
+        return []
+    result: list[TuiRegistration] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        instance_id = item.get("tuiInstanceID")
+        pid = item.get("pid")
+        directory = item.get("directory")
+        if not isinstance(instance_id, str) or not instance_id:
+            continue
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+            continue
+        if not isinstance(directory, str) or not directory:
+            continue
+        current = item.get("currentSessionID")
+        result.append(
+            TuiRegistration(
+                tui_instance_id=instance_id,
+                pid=pid,
+                directory=directory,
+                current_session_id=current if isinstance(current, str) and current else None,
+            )
+        )
+    return result
+
+
+def choose_tui_registration(
+    registrations: Iterable[TuiRegistration],
+    *,
+    directory: str,
+    root_session_id: str,
+    session_id: str,
+) -> NavigationChoice:
+    """Pick one unambiguous TUI; never switch a random terminal."""
+
+    normalized = _normalized_windows_path(directory) if directory else ""
+    candidates = [
+        registration
+        for registration in registrations
+        if normalized
+        and _normalized_windows_path(registration.directory) == normalized
+    ]
+    if not candidates:
+        return NavigationChoice(None, "no_tui")
+    exact = [
+        registration
+        for registration in candidates
+        if registration.current_session_id in {root_session_id, session_id}
+    ]
+    if len(exact) == 1:
+        return NavigationChoice(exact[0], "ok")
+    if len(candidates) == 1:
+        return NavigationChoice(candidates[0], "ok")
+    return NavigationChoice(None, "ambiguous")
+
+
 class OpenCodeClient:
     def __init__(self, endpoint: ServiceEndpoint) -> None:
         self.endpoint = endpoint
@@ -540,6 +683,70 @@ class OpenCodeClient:
         if not isinstance(value, dict):
             raise ValueError(f"Unexpected response from {path}")
         return value
+
+    def rpc(
+        self,
+        rpc_id: str,
+        method: str,
+        payload: dict[str, Any],
+        timeout: float = 6.0,
+    ) -> dict[str, Any]:
+        path = (
+            f"/api/rpc/{urllib.parse.quote(rpc_id)}"
+            f"/{urllib.parse.quote(method)}"
+        )
+        request = urllib.request.Request(
+            self.endpoint.url + path,
+            data=json.dumps({"input": payload}).encode("utf-8"),
+            method="POST",
+            headers={
+                "Authorization": basic_auth_header(self.endpoint.password),
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+                "User-Agent": "OpenCodeWidget/1",
+            },
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                value = json.load(response)
+        except urllib.error.HTTPError as error:
+            try:
+                body = json.loads(error.read(4096).decode("utf-8", "replace"))
+            except (ValueError, OSError):
+                body = None
+            raise RpcError(_rpc_error_kind(body)) from None
+        except (urllib.error.URLError, TimeoutError, OSError):
+            raise RpcError("unavailable") from None
+        if not isinstance(value, dict):
+            raise RpcError("invalid_response")
+        if "error" in value:
+            raise RpcError(_rpc_error_kind(value))
+        output = value.get("output")
+        return output if isinstance(output, dict) else {}
+
+    def list_tuis(self) -> list[TuiRegistration]:
+        return parse_tui_registrations(
+            self.rpc("aurora-navigation", "listTuis", {})
+        )
+
+    def select_session(
+        self,
+        target_tui_id: str,
+        session_id: str,
+        request_id: str,
+    ) -> dict[str, Any]:
+        output = self.rpc(
+            "aurora-navigation",
+            "selectSession",
+            {
+                "targetTuiID": target_tui_id,
+                "sessionID": session_id,
+                "requestID": request_id,
+            },
+        )
+        if output.get("acknowledged") is not True:
+            raise RpcError("selection_not_acknowledged")
+        return output
 
     def bootstrap(self) -> tuple[
         list[dict[str, Any]],
@@ -950,142 +1157,284 @@ def get_work_area() -> tuple[int, int, int, int]:
     return rect.left, rect.top, rect.right, rect.bottom
 
 
-class StatusIndicator:
-    SIZE = 30
+def _global_position(event: Any) -> tuple[int, int]:
+    """Read a mouse event's screen position across Qt minor versions."""
+    position = (
+        event.globalPosition() if hasattr(event, "globalPosition") else event.globalPos()
+    )
+    return int(position.x()), int(position.y())
 
-    def __init__(self, parent, background: str, font) -> None:
-        self.canvas = tk.Canvas(
-            parent,
-            width=self.SIZE,
-            height=self.SIZE,
-            bg=background,
-            bd=0,
-            highlightthickness=0,
-        )
-        self.track = self.canvas.create_oval(
-            5,
-            5,
-            25,
-            25,
-            outline=BORDER,
-            width=2,
-        )
-        self.arc = self.canvas.create_arc(
-            5,
-            5,
-            25,
-            25,
-            start=0,
-            extent=112,
-            style="arc",
-            outline=STATUS_COLORS["busy"],
-            width=3,
-            state="hidden",
-        )
-        self.symbol = self.canvas.create_text(
-            15,
-            15,
-            text="",
-            fill=MUTED_TEXT,
-            font=font,
-        )
 
-    def update(self, status: str, angle: int, background: str) -> None:
+def _enable_acrylic(window: QWidget) -> None:
+    """Enable Windows acrylic where supported; opaque Aurora is the fallback."""
+    if os.name != "nt":
+        return
+    try:
+        class AccentPolicy(ctypes.Structure):
+            _fields_ = [
+                ("AccentState", ctypes.c_int),
+                ("AccentFlags", ctypes.c_int),
+                ("GradientColor", ctypes.c_uint),
+                ("AnimationId", ctypes.c_int),
+            ]
+
+        class WindowCompositionAttribute(ctypes.Structure):
+            _fields_ = [
+                ("Attribute", ctypes.c_int),
+                ("Data", ctypes.c_void_p),
+                ("DataLength", ctypes.c_int),
+            ]
+
+        policy = AccentPolicy()
+        policy.AccentState = 4  # ACCENT_ENABLE_ACRYLICBLURBEHIND
+        policy.GradientColor = 0x9913131A
+        attribute = WindowCompositionAttribute()
+        attribute.Attribute = 19  # WCA_ACCENT_POLICY
+        attribute.Data = ctypes.addressof(policy)
+        attribute.DataLength = ctypes.sizeof(policy)
+        ctypes.windll.user32.SetWindowCompositionAttribute(
+            int(window.winId()), ctypes.byref(attribute)
+        )
+    except (AttributeError, OSError, ValueError):  # pragma: no cover - platform specific
+        pass
+
+
+class SvgIcon(QWidget):
+    """A small currentColor-compatible SVG rendered by QSvgRenderer."""
+
+    def __init__(
+        self,
+        name: str,
+        color: str = AURORA_MUTED,
+        size: int = ICON_SIZE,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.name = str(name)
+        if self.name.endswith(".svg"):
+            self.name = self.name[:-4]
+        self.color = color
+        self._size = int(size)
+        self.setFixedSize(self._size, self._size)
+        self.renderer = QSvgRenderer()
+        self.reload()
+
+    def svg_text(self) -> str:
+        path = ICON_DIR / f"{self.name}.svg"
+        return path.read_text(encoding="utf-8").replace("currentColor", self.color)
+
+    def reload(self) -> None:
+        data = QByteArray(self.svg_text().encode("utf-8"))
+        if not self.renderer.load(data):
+            raise ValueError(f"Invalid SVG icon: {self.name}")
+        self.update()
+
+    def set_icon(self, name: str, color: str | None = None) -> None:
+        self.name = str(name).removesuffix(".svg")
+        if color is not None:
+            self.color = color
+        self.reload()
+
+    def set_color(self, color: str) -> None:
+        if color == self.color:
+            return
+        self.color = color
+        self.reload()
+
+    def sizeHint(self) -> QSize:
+        return QSize(self._size, self._size)
+
+    def render_into(self, device: Any) -> None:
+        painter = QPainter(device)
+        try:
+            painter.setRenderHint(QPainter.Antialiasing)
+            self.renderer.render(painter, QRectF(0, 0, self._size, self._size))
+        finally:
+            painter.end()
+
+    def paintEvent(self, _event: Any) -> None:
+        self.render_into(self)
+
+
+class StatusRing(QWidget):
+    """28 px status ring with independent orbit and opacity animations."""
+
+    GLYPH_SIZE = 14
+
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        size: int = RING_SIZE,
+        status: str = "idle",
+    ) -> None:
+        super().__init__(parent)
+        self._size = int(size)
+        self.setFixedSize(self._size, self._size)
+        self.status = "idle"
+        self.angle = 0.0
+        self.opacity = 1.0
+
+        self.orbit = QVariantAnimation(self)
+        self.orbit.setStartValue(0)
+        self.orbit.setEndValue(360)
+        self.orbit.setDuration(1100)
+        self.orbit.setEasingCurve(QEasingCurve.Linear)
+        self.orbit.setLoopCount(-1)
+        self.orbit.valueChanged.connect(self._set_angle)
+
+        self.pulse = QVariantAnimation(self)
+        self.pulse.setStartValue(0.35)
+        self.pulse.setEndValue(1.0)
+        self.pulse.setDuration(1800)
+        self.pulse.setEasingCurve(QEasingCurve.InOutSine)
+        self.pulse.setLoopCount(-1)
+        self.pulse.valueChanged.connect(self._set_opacity)
+
+        self.glyphs: dict[str, SvgIcon] = {}
+        for name in ("check", "triangle-alert", "x"):
+            glyph = SvgIcon(name, AURORA_MUTED, self.GLYPH_SIZE, self)
+            offset = (self._size - self.GLYPH_SIZE) // 2
+            glyph.move(offset, offset)
+            glyph.hide()
+            self.glyphs[name] = glyph
+
+        self.set_status(status)
+
+    def _set_angle(self, value: Any) -> None:
+        self.angle = float(value)
+        self.update()
+
+    def _set_opacity(self, value: Any) -> None:
+        self.opacity = float(value)
+        self.update()
+
+    def set_status(self, status: str) -> None:
+        self.status = status
         visual = indicator_visual(status)
-        self.canvas.configure(bg=background)
-        self.canvas.itemconfigure(
-            self.track,
-            outline="#303039" if visual.animated else visual.color,
-        )
-        self.canvas.itemconfigure(
-            self.arc,
-            start=angle,
-            outline=visual.color,
-            state="normal" if visual.animated else "hidden",
-        )
-        self.canvas.itemconfigure(
-            self.symbol,
-            text=visual.symbol,
-            fill=visual.color,
-        )
+        for name, glyph in self.glyphs.items():
+            active = name == visual.icon
+            if active:
+                glyph.set_color(visual.color)
+            glyph.setVisible(active)
+
+        if visual.animated:
+            if self.orbit.state() != QVariantAnimation.Running:
+                self.orbit.start()
+            if self.pulse.state() != QVariantAnimation.Running:
+                self.pulse.start()
+        else:
+            self.orbit.stop()
+            self.pulse.stop()
+            self.angle = 0.0
+            self.opacity = 1.0
+        self.update()
+
+    def sizeHint(self) -> QSize:
+        return QSize(self._size, self._size)
+
+    def paintEvent(self, _event: Any) -> None:
+        visual = indicator_visual(self.status)
+        painter = QPainter(self)
+        try:
+            painter.setRenderHint(QPainter.Antialiasing)
+            glow = QColor(AURORA_TEAL if visual.animated else AURORA_VIOLET)
+            glow.setAlpha(38)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QBrush(glow))
+            painter.drawEllipse(self.rect().adjusted(-1, -1, 0, 0))
+
+            ring_color = QColor(
+                AURORA_BORDER if visual.animated else visual.color
+            )
+            ring_color.setAlphaF(max(0.35, self.opacity))
+            painter.setPen(QPen(ring_color, 2))
+            painter.setBrush(Qt.NoBrush)
+            bounds = self.rect().adjusted(2, 2, -2, -2)
+            painter.drawEllipse(bounds)
+
+            if visual.animated:
+                arc = QPen(QColor(visual.color), 3)
+                arc.setCapStyle(Qt.RoundCap)
+                painter.setPen(arc)
+                painter.drawArc(bounds, int(-self.angle * 16), 112 * 16)
+        finally:
+            painter.end()
 
 
-class SessionCard:
-    def __init__(self, app: "WidgetApp", row: DisplayRow) -> None:
+class SessionCard(QFrame):
+    """One persistent card per (server URL, session ID)."""
+
+    def __init__(self, app: "AuroraWindow", row: DisplayRow) -> None:
+        super().__init__(app.rows_host)
         self.app = app
         self.row = row
         self.key = (row.state.server_url, row.session_id)
-        self.frame = tk.Frame(
-            app.rows_frame,
-            bg=PANEL,
-            height=app.ROW_HEIGHT,
-            cursor="hand2",
-            highlightbackground=BORDER,
-            highlightthickness=0,
-        )
-        self.frame.pack_propagate(False)
-        self.indicator = StatusIndicator(self.frame, PANEL, app.small_font)
-        self.indicator.canvas.pack(side="left", padx=(6 + row.depth * 14, 2))
-        self.text_frame = tk.Frame(self.frame, bg=PANEL)
-        self.text_frame.pack(side="left", fill="both", expand=True, pady=5)
-        self.name_label = tk.Label(
-            self.text_frame,
-            bg=PANEL,
-            fg=TEXT,
-            font=app.font,
-            anchor="w",
-        )
-        self.name_label.pack(fill="x")
-        self.detail_label = tk.Label(
-            self.text_frame,
-            bg=PANEL,
-            fg=MUTED_TEXT,
-            font=app.small_font,
-            anchor="w",
-        )
-        self.detail_label.pack(fill="x")
-        self.timer_label = tk.Label(
-            self.frame,
-            bg=PANEL,
-            fg=MUTED_TEXT,
-            font=app.small_font,
-            width=7,
-        )
-        self.timer_label.pack(side="right", padx=(4, 8))
-        self.widgets = (
-            self.frame,
-            self.indicator.canvas,
+        self.setFixedHeight(CARD_HEIGHT)
+        self.setCursor(Qt.PointingHandCursor)
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(6 + row.depth * 14, 4, 8, 4)
+        layout.setSpacing(8)
+
+        self.indicator = StatusRing(self, RING_SIZE, row.state.status)
+        layout.addWidget(self.indicator, 0, Qt.AlignVCenter)
+
+        self.text_frame = QFrame(self)
+        text_layout = QVBoxLayout(self.text_frame)
+        text_layout.setContentsMargins(0, 0, 0, 0)
+        text_layout.setSpacing(0)
+        self.name_label = QLabel(self.text_frame)
+        self.detail_label = QLabel(self.text_frame)
+        for label in (self.name_label, self.detail_label):
+            label.setTextInteractionFlags(Qt.NoTextInteraction)
+            text_layout.addWidget(label)
+        layout.addWidget(self.text_frame, 1)
+
+        self.timer_label = QLabel(self)
+        self.timer_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        layout.addWidget(self.timer_label, 0)
+
+        self.targets = (
+            self,
+            self.indicator,
             self.text_frame,
             self.name_label,
             self.detail_label,
             self.timer_label,
         )
-        for widget in self.widgets:
-            widget.bind("<Enter>", self._enter)
-            widget.bind("<Leave>", self._leave)
-            app._bind_drag(widget, row.state)
+        for widget in self.targets:
+            widget.setAttribute(Qt.WA_Hover, True)
+            app.register_card_target(widget, self)
 
-    def _enter(self, _event) -> None:
-        self.app._hover(self.key)
+        self.update(row, time.time(), 0)
 
-    def _leave(self, _event) -> None:
-        self.app._unhover(self.key)
+    def sizeHint(self) -> QSize:
+        return QSize(self.app.WIDTH - 8, CARD_HEIGHT)
 
-    def update(self, row: DisplayRow, now: float, angle: int) -> None:
+    def update(  # type: ignore[override]
+        self,
+        row: DisplayRow | None = None,
+        now: float | None = None,
+        angle: float = 0,
+    ) -> Any:
+        if row is None:
+            return super().update()
         self.row = row
         state = row.state
-        background = PANEL
-        if state.highlight_until > now:
-            background = FLASH
-        elif self.app.hover_key == self.key:
-            background = HOVER
-        self.frame.configure(bg=background)
-        self.text_frame.configure(bg=background)
-        self.name_label.configure(bg=background)
-        self.detail_label.configure(bg=background)
-        self.timer_label.configure(bg=background)
-        self.indicator.update(state.status, angle, background)
-        self.indicator.canvas.pack_configure(padx=(6 + row.depth * 14, 2))
+        now = time.time() if now is None else now
+        background = AURORA_FLASH if state.highlight_until > now else (
+            AURORA_HOVER if self.app.hover_key == self.key else AURORA_PANEL
+        )
+        self.setStyleSheet(
+            "SessionCard {"
+            f"background: {background};"
+            f"border: 1px solid {AURORA_BORDER};"
+            "border-radius: 8px;"
+            "}"
+            f"QLabel {{ color: {AURORA_TEXT}; background: transparent; }}"
+        )
+        self.layout().setContentsMargins(6 + row.depth * 14, 4, 8, 4)
+        self.indicator.set_status(state.status)
 
         project = Path(state.directory).name if state.directory else "OpenCode"
         primary = state.title if row.depth else project
@@ -1094,113 +1443,174 @@ class SessionCard:
             if state.status == "permission"
             else state.title if not row.depth and state.title != project else state.status
         )
-        self.name_label.configure(text=primary)
-        self.detail_label.configure(text=secondary)
+        self.name_label.setText(primary)
+        self.detail_label.setText(secondary)
+        self.detail_label.setStyleSheet(f"QLabel {{ color: {AURORA_MUTED}; }}")
         timer = ""
         if state.status in {"busy", "permission", "retry"} and state.run_started:
             timer = format_duration(now - state.run_started)
-        self.timer_label.configure(text=timer)
+        self.timer_label.setText(timer)
+        return None
 
     def destroy(self) -> None:
-        self.frame.destroy()
+        for widget in self.targets:
+            self.app.unregister_card_target(widget)
+        self.setParent(None)
+        self.deleteLater()
 
 
-class WidgetApp:
+class AuroraWindow(QWidget):
     WIDTH = 390
     HEADER_HEIGHT = 38
-    ROW_HEIGHT = 46
+    ROW_HEIGHT = CARD_HEIGHT
 
-    def __init__(self) -> None:
-        if tk is None:
-            raise RuntimeError("tkinter is required")
-        self.root = tk.Tk()
-        self.root.title(APP_NAME)
-        self.root.overrideredirect(True)
-        self.root.attributes("-topmost", True)
-        self.root.attributes("-alpha", 0.88)
-        self.root.configure(bg=BORDER)
-        self.root.protocol("WM_DELETE_WINDOW", self.close)
+    def __init__(self, autostart: bool = True) -> None:
+        self._owned_app = None
+        if QApplication.instance() is None:
+            self._owned_app = QApplication([])
+        super().__init__(
+            None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
+        )
+        self.setWindowTitle(APP_NAME)
+        self.setFixedWidth(self.WIDTH)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        _enable_acrylic(self)
+
         self.store = SessionStore()
         self.events: queue.Queue[tuple[str, str, Any]] = queue.Queue()
         self.stop_event = threading.Event()
         self.workers: dict[str, EventWorker] = {}
+        self.clients: dict[str, OpenCodeClient] = {}
+        self.transient_message = ""
         self.muted = False
         self.drag = DragTracker()
         self.hover_key: tuple[str, str] | None = None
         self.positioned = False
         self.connection_message = "Discovering OpenCode…"
-        self.indicator_angle = 0
         self.cards: dict[tuple[str, str], SessionCard] = {}
         self.card_order: tuple[tuple[str, str], ...] = ()
         self.last_row_count = -1
-        self.font = self._choose_font(10)
-        self.small_font = self._choose_font(9)
-        self.icon_font = self._choose_icon_font(10)
+        self.drag_targets: dict[QWidget, SessionCard | None] = {}
+        self.button_targets: dict[QWidget, Any] = {}
+        self._build_ui()
 
-        self.container = tk.Frame(self.root, bg=BACKGROUND, bd=0)
-        self.container.pack(fill="both", expand=True, padx=1, pady=1)
-        self.header = tk.Frame(self.container, bg=BACKGROUND, height=self.HEADER_HEIGHT)
-        self.header.pack(fill="x")
-        self.header.pack_propagate(False)
-        self.title_label = tk.Label(
-            self.header,
-            text="  ◈ OpenCode",
-            bg=BACKGROUND,
-            fg=TEXT,
-            font=self.font,
-            anchor="w",
+        self.drain_timer = QTimer(self)
+        self.drain_timer.setInterval(80)
+        self.drain_timer.timeout.connect(self._drain_events)
+        self.tick_timer = QTimer(self)
+        self.tick_timer.setInterval(250)
+        self.tick_timer.timeout.connect(self._tick)
+        self.discovery_timer = QTimer(self)
+        self.discovery_timer.setInterval(15000)
+        self.discovery_timer.timeout.connect(self._schedule_discovery)
+
+        if autostart:
+            self.start()
+
+    def _build_ui(self) -> None:
+        self.setStyleSheet(
+            "QWidget {"
+            f"background: {AURORA_BACKGROUND};"
+            f"color: {AURORA_TEXT};"
+            "font-family: 'Cascadia Mono', 'Segoe UI';"
+            "font-size: 10px;"
+            "}"
         )
-        self.title_label.pack(side="left", fill="both", expand=True)
-        self.mute_button = self._header_button("🔔", self.toggle_mute, width=4)
-        self.close_button = self._header_button("×", self.close, width=3)
-        self.rows_frame = tk.Frame(self.container, bg=BACKGROUND)
-        self.rows_frame.pack(fill="both", expand=True)
-        self.status_label = tk.Label(
-            self.rows_frame,
-            text=self.connection_message,
-            bg=BACKGROUND,
-            fg=MUTED_TEXT,
-            font=self.small_font,
-            padx=12,
-            pady=10,
-        )
-        self.status_label.pack(fill="x")
-        for widget in (self.header, self.title_label):
-            self._bind_drag(widget, None)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(1, 1, 1, 1)
+        root.setSpacing(0)
 
-        threading.Thread(target=self._discover, daemon=True).start()
-        self.root.after(80, self._drain_events)
-        self.root.after(250, self._tick)
-        self.root.after(15000, self._schedule_discovery)
+        self.header = QFrame(self)
+        self.header.setFixedHeight(self.HEADER_HEIGHT)
+        header_layout = QHBoxLayout(self.header)
+        header_layout.setContentsMargins(8, 4, 6, 4)
+        header_layout.setSpacing(6)
+        self.logo_icon = SvgIcon("logo-flow", AURORA_TEAL, 18, self.header)
+        self.title_label = QLabel("OpenCode", self.header)
+        header_layout.addWidget(self.logo_icon)
+        header_layout.addWidget(self.title_label)
+        header_layout.addStretch(1)
+        self.mute_icon = SvgIcon("volume-2", AURORA_MUTED, 16, self.header)
+        self.close_icon = SvgIcon("x", AURORA_MUTED, 16, self.header)
+        self.mute_button = self._header_button(self.mute_icon)
+        self.close_button = self._header_button(self.close_icon)
+        header_layout.addWidget(self.mute_button)
+        header_layout.addWidget(self.close_button)
+        root.addWidget(self.header)
 
-    def _choose_font(self, size: int):
-        families = set(tkfont.families(self.root))
-        family = "Cascadia Mono" if "Cascadia Mono" in families else "Segoe UI"
-        return (family, size)
+        self.rows_host = QWidget(self)
+        rows_layout = QVBoxLayout(self.rows_host)
+        rows_layout.setContentsMargins(4, 2, 4, 4)
+        rows_layout.setSpacing(2)
+        self.status_label = QLabel(self.connection_message, self.rows_host)
+        self.status_label.setStyleSheet(f"QLabel {{ color: {AURORA_MUTED}; padding: 8px; }}")
+        rows_layout.addWidget(self.status_label)
+        self.card_layout = QVBoxLayout()
+        self.card_layout.setContentsMargins(0, 0, 0, 0)
+        self.card_layout.setSpacing(2)
+        rows_layout.addLayout(self.card_layout)
+        rows_layout.addStretch(1)
+        root.addWidget(self.rows_host, 1)
 
-    def _choose_icon_font(self, size: int):
-        families = set(tkfont.families(self.root))
-        family = "Segoe UI Emoji" if "Segoe UI Emoji" in families else "Segoe UI Symbol"
-        return (family, size)
+        for widget in (self.header, self.title_label, self.logo_icon):
+            self.register_drag_target(widget, None)
+        self.button_targets[self.mute_button] = self.toggle_mute
+        self.button_targets[self.close_button] = self.close
 
-    def _header_button(self, text: str, command, width: int):
-        button = tk.Button(
-            self.header,
-            text=text,
-            command=command,
-            bg=BACKGROUND,
-            fg=MUTED_TEXT,
-            activebackground=HOVER,
-            activeforeground=TEXT,
-            relief="flat",
-            bd=0,
-            highlightthickness=0,
-            font=self.icon_font,
-            width=width,
-            cursor="hand2",
-        )
-        button.pack(side="left", fill="y")
+    def _header_button(self, icon: SvgIcon) -> QFrame:
+        button = QFrame(self.header)
+        button.setFixedSize(28, 28)
+        button.setCursor(Qt.PointingHandCursor)
+        layout = QHBoxLayout(button)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(icon, 0, Qt.AlignCenter)
+        button.installEventFilter(self)
         return button
+
+    def register_card_target(self, widget: QWidget, card: SessionCard) -> None:
+        self.register_drag_target(widget, card)
+
+    def unregister_card_target(self, widget: QWidget) -> None:
+        self.drag_targets.pop(widget, None)
+
+    def register_drag_target(self, widget: QWidget, card: SessionCard | None) -> None:
+        self.drag_targets[widget] = card
+        widget.installEventFilter(self)
+
+    def eventFilter(self, obj: QWidget, event: QEvent) -> bool:  # type: ignore[override]
+        kind = event.type()
+        if obj in self.button_targets:
+            if kind == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton:
+                self.button_targets[obj]()
+            return True
+        if obj not in self.drag_targets:
+            return super().eventFilter(obj, event)
+
+        card = self.drag_targets[obj]
+        if card is not None and kind == QEvent.HoverEnter:
+            self._hover(card.key)
+        if card is not None and kind == QEvent.HoverLeave:
+            self._unhover(card.key)
+        if kind == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
+            x, y = _global_position(event)
+            self.drag.press(x, y, self.x(), self.y())
+            return True
+        if kind == QEvent.MouseMove and event.buttons() & Qt.LeftButton:
+            x, y = _global_position(event)
+            if self.drag.move(x, y):
+                left, top = self.drag.window_position(x, y)
+                self.move(left, top)
+            return True
+        if kind == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton:
+            if card is not None and not self.drag.dragged:
+                self.focus_session(card.row.state)
+            return True
+        return super().eventFilter(obj, event)
+
+    def start(self) -> None:
+        threading.Thread(target=self._discover, daemon=True).start()
+        for timer in (self.drain_timer, self.tick_timer, self.discovery_timer):
+            timer.start()
 
     def _discover(self) -> None:
         endpoints = discover_services()
@@ -1210,11 +1620,11 @@ class WidgetApp:
         if self.stop_event.is_set():
             return
         threading.Thread(target=self._discover, daemon=True).start()
-        self.root.after(15000, self._schedule_discovery)
 
     def _start_worker(self, endpoint: ServiceEndpoint) -> None:
         if endpoint.url in self.workers:
             return
+        self.clients[endpoint.url] = OpenCodeClient(endpoint)
         worker = EventWorker(endpoint, self.events, self.stop_event)
         self.workers[endpoint.url] = worker
         worker.start()
@@ -1241,114 +1651,188 @@ class WidgetApp:
                     signals = self.store.apply_event(server_url, payload)
                     if signals:
                         self._notify()
+                elif kind == "navigation":
+                    state, tui_pid, message = payload
+                    self._apply_navigation(state, tui_pid, message)
                 elif kind == "connection" and not self.store.visible_rows():
                     self.connection_message = "Reconnecting…"
         except queue.Empty:
             pass
         self._render()
-        if not self.stop_event.is_set():
-            self.root.after(80, self._drain_events)
 
     def _tick(self) -> None:
-        self.indicator_angle = (self.indicator_angle - 24) % 360
+        # Text timers refresh here; ring animation lives entirely in StatusRing.
         self._render()
-        if not self.stop_event.is_set():
-            self.root.after(250, self._tick)
 
     def _render(self) -> None:
-        rows = self.store.visible_rows()
+        self.sync_rows(self.store.visible_rows())
+
+    def sync_rows(
+        self, rows: list[DisplayRow], now: float | None = None
+    ) -> KeyReconciliation:
+        """Reconcile card widgets by session key without rebuilding retained rows."""
+        rows = list(rows)
         requested = tuple(
-            (row.state.server_url, row.session_id)
-            for row in rows
+            (row.state.server_url, row.session_id) for row in rows
         )
         reconciliation = reconcile_keys(self.card_order, requested)
         for key in reconciliation.removed:
             card = self.cards.pop(key, None)
-            if card:
+            if card is not None:
                 card.destroy()
+
         rows_by_key = {
-            (row.state.server_url, row.session_id): row
-            for row in rows
+            (row.state.server_url, row.session_id): row for row in rows
         }
         for key in reconciliation.added:
             self.cards[key] = SessionCard(self, rows_by_key[key])
 
         if requested != self.card_order:
-            for card in self.cards.values():
-                card.frame.pack_forget()
-            for key in requested:
-                self.cards[key].frame.pack(fill="x", padx=4, pady=(0, 2))
+            for index, key in enumerate(requested):
+                self.card_layout.insertWidget(index, self.cards[key])
             self.card_order = requested
 
-        now = time.time()
+        now = time.time() if now is None else now
         for key in requested:
-            self.cards[key].update(rows_by_key[key], now, self.indicator_angle)
+            self.cards[key].update(rows_by_key[key], now, 0)
 
-        if rows:
-            self.status_label.pack_forget()
-        else:
-            self.status_label.configure(
-                text=self.connection_message or "No active sessions"
-            )
-            if not self.status_label.winfo_manager():
-                self.status_label.pack(fill="x")
+        message = self.transient_message or (
+            self.connection_message if not rows else ""
+        )
+        if not rows and not message:
+            message = "No active sessions"
+        self.status_label.setVisible(bool(message))
+        self.status_label.setText(message)
 
         count = max(1, len(rows))
         height = self.HEADER_HEIGHT + min(count, 12) * self.ROW_HEIGHT + 2
-        left, top, right, bottom = get_work_area()
-        height = min(height, bottom - top - 16)
+        if message and rows:
+            height += 30
+        _, top, _, bottom = get_work_area()
+        height = max(self.HEADER_HEIGHT + 16, min(height, bottom - top - 16))
+        self.resize(self.WIDTH, height)
         if not self.positioned:
-            x = right - self.WIDTH - 12
-            y = bottom - height - 12
-            self.root.geometry(f"{self.WIDTH}x{height}+{x}+{y}")
+            left, _, right, _ = get_work_area()
+            self.move(right - self.WIDTH - 12, bottom - height - 12)
             self.positioned = True
-        elif len(rows) != self.last_row_count:
-            self.root.geometry(f"{self.WIDTH}x{height}")
         self.last_row_count = len(rows)
+        return reconciliation
 
     def _hover(self, key: tuple[str, str]) -> None:
+        if self.hover_key == key:
+            return
+        previous = self.hover_key
         self.hover_key = key
-        card = self.cards.get(key)
-        if card:
-            card.update(card.row, time.time(), self.indicator_angle)
+        for hovered_key in (previous, key):
+            card = self.cards.get(hovered_key) if hovered_key else None
+            if card:
+                card.update(card.row, time.time(), 0)
 
     def _unhover(self, key: tuple[str, str]) -> None:
-        if self.hover_key == key:
-            self.hover_key = None
-            card = self.cards.get(key)
-            if card:
-                card.update(card.row, time.time(), self.indicator_angle)
-
-    def _bind_drag(self, widget, state: SessionState | None) -> None:
-        widget.bind(
-            "<ButtonPress-1>",
-            lambda event: self.drag.press(
-                event.x_root, event.y_root, self.root.winfo_x(), self.root.winfo_y()
-            ),
-        )
-
-        def motion(event) -> None:
-            if self.drag.move(event.x_root, event.y_root):
-                x, y = self.drag.window_position(event.x_root, event.y_root)
-                self.root.geometry(f"+{x}+{y}")
-
-        def release(_event) -> None:
-            if not self.drag.dragged and state is not None:
-                self.focus_session(state)
-
-        widget.bind("<B1-Motion>", motion)
-        widget.bind("<ButtonRelease-1>", release)
+        if self.hover_key != key:
+            return
+        self.hover_key = None
+        card = self.cards.get(key)
+        if card:
+            card.update(card.row, time.time(), 0)
 
     def focus_session(self, state: SessionState) -> None:
-        window = resolve_terminal_window(state.directory, state.title)
-        if window and activate_window(window.hwnd):
+        threading.Thread(
+            target=self._navigate_to_session, args=(state,), daemon=True
+        ).start()
+
+    def _root_session(self, state: SessionState) -> SessionState:
+        root = state
+        visited = {state.session_id}
+        while root.parent_id:
+            parent = self.store.find(state.server_url, root.parent_id)
+            if parent is None or parent.session_id in visited:
+                break
+            visited.add(parent.session_id)
+            root = parent
+        return root
+
+    def _navigate_to_session(self, state: SessionState) -> None:
+        client = self.clients.get(state.server_url)
+        if client is None:
+            self.events.put(
+                ("navigation", state.server_url, (state, None, "Terminal not uniquely identified"))
+            )
             return
-        self.connection_message = "Terminal not uniquely identified"
-        self.root.after(2200, self._clear_transient_message)
+        try:
+            registrations = client.list_tuis()
+        except RpcError:
+            self.events.put(
+                (
+                    "navigation",
+                    state.server_url,
+                    (state, None, "Exact switch unavailable: plugin not loaded"),
+                )
+            )
+            return
+
+        root = self._root_session(state)
+        choice = choose_tui_registration(
+            registrations,
+            directory=state.directory or root.directory,
+            root_session_id=root.session_id,
+            session_id=state.session_id,
+        )
+        if choice.registration is None:
+            message = (
+                "Multiple TUIs match; not switching"
+                if choice.reason == "ambiguous"
+                else "No registered TUI for this project"
+            )
+            self.events.put(("navigation", state.server_url, (state, None, message)))
+            return
+
+        request_id = f"req_{int(time.time() * 1000)}_{os.getpid()}"
+        try:
+            client.select_session(
+                choice.registration.tui_instance_id,
+                state.session_id,
+                request_id,
+            )
+        except RpcError as error:
+            self.events.put(
+                (
+                    "navigation",
+                    state.server_url,
+                    (state, None, f"Session switch failed: {error.kind}"),
+                )
+            )
+            return
+        self.events.put(
+            ("navigation", state.server_url, (state, choice.registration.pid, ""))
+        )
+
+    def _apply_navigation(
+        self, state: SessionState, tui_pid: int | None, message: str
+    ) -> None:
+        if tui_pid is not None:
+            window = choose_terminal_window(list_processes(), list_windows(), tui_pid)
+            if window is None:
+                window = resolve_terminal_window(state.directory, state.title)
+            if window:
+                activate_window(window.hwnd)
+            self._show_transient("Switched to exact session")
+            return
+        window = resolve_terminal_window(state.directory, state.title)
+        if window:
+            activate_window(window.hwnd)
+        self._show_transient(message or "Terminal not uniquely identified")
+
+    def _show_transient(self, message: str) -> None:
+        self.transient_message = message
+        self.status_label.setText(message)
+        QTimer.singleShot(2600, self._clear_transient_message)
 
     def _clear_transient_message(self) -> None:
-        if self.connection_message == "Terminal not uniquely identified":
-            self.connection_message = ""
+        if not self.transient_message:
+            return
+        self.transient_message = ""
+        self._render()
 
     def _notify(self) -> None:
         if not self.muted and winsound is not None:
@@ -1356,14 +1840,21 @@ class WidgetApp:
 
     def toggle_mute(self) -> None:
         self.muted = not self.muted
-        self.mute_button.configure(text="🔕" if self.muted else "🔔")
+        self.mute_icon.set_icon("volume-x" if self.muted else "volume-2")
 
-    def close(self) -> None:
+    def close(self) -> None:  # type: ignore[override]
         self.stop_event.set()
-        self.root.destroy()
+        for timer in (self.drain_timer, self.tick_timer, self.discovery_timer):
+            timer.stop()
+        super().close()
 
     def run(self) -> None:
-        self.root.mainloop()
+        self.show()
+        QApplication.instance().exec()
+
+
+# Preserve the pre-Qt class name for callers that construct the widget directly.
+WidgetApp = AuroraWindow
 
 
 def probe() -> int:

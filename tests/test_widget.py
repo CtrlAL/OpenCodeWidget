@@ -264,5 +264,146 @@ class ProcessSelectionTests(unittest.TestCase):
         self.assertEqual(selected.hwnd, 400)
 
 
+class NavigationTests(unittest.TestCase):
+    def _client(self):
+        return widget.OpenCodeClient(
+            widget.ServiceEndpoint("http://127.0.0.1:28894", "secret")
+        )
+
+    def test_rpc_posts_input_with_basic_auth(self):
+        client = self._client()
+        captured = {}
+
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self, *_args):
+                return json.dumps({"output": {"acknowledged": True}}).encode()
+
+        def fake_urlopen(request, timeout=0):
+            captured["url"] = request.full_url
+            captured["method"] = request.get_method()
+            captured["body"] = json.loads(request.data.decode())
+            captured["auth"] = request.get_header("Authorization")
+            return Response()
+
+        from unittest import mock
+
+        with mock.patch.object(widget.urllib.request, "urlopen", fake_urlopen):
+            output = client.rpc(
+                "aurora-navigation",
+                "selectSession",
+                {"sessionID": "ses_1", "targetTuiID": "tui_a"},
+            )
+
+        self.assertEqual(output, {"acknowledged": True})
+        self.assertEqual(
+            captured["url"],
+            "http://127.0.0.1:28894/api/rpc/aurora-navigation/selectSession",
+        )
+        self.assertEqual(captured["method"], "POST")
+        self.assertEqual(
+            captured["body"],
+            {"input": {"sessionID": "ses_1", "targetTuiID": "tui_a"}},
+        )
+        self.assertTrue(captured["auth"].startswith("Basic "))
+
+    def test_rpc_maps_typed_error_without_echoing_content(self):
+        import io
+        import urllib.error
+        from unittest import mock
+
+        client = self._client()
+        error = urllib.error.HTTPError(
+            "http://127.0.0.1:28894/api/rpc/aurora-navigation/selectSession",
+            404,
+            "Not Found",
+            None,
+            io.BytesIO(
+                b'{"_tag":"RpcError","type":"target_not_found","message":"private prompt text"}'
+            ),
+        )
+        with mock.patch.object(widget.urllib.request, "urlopen", side_effect=error):
+            with self.assertRaises(widget.RpcError) as caught:
+                client.rpc("aurora-navigation", "selectSession", {})
+
+        self.assertEqual(caught.exception.kind, "target_not_found")
+        self.assertNotIn("private prompt text", str(caught.exception))
+
+    def test_parse_tui_registrations_keeps_only_routing_metadata(self):
+        registrations = widget.parse_tui_registrations(
+            {
+                "tuis": [
+                    {
+                        "tuiInstanceID": "tui_a",
+                        "pid": 10,
+                        "directory": r"F:\Projects\Alpha",
+                        "currentSessionID": "ses_root",
+                        "prompt": "must not be retained",
+                    },
+                    {"tuiInstanceID": "tui_b", "pid": "bad", "directory": ""},
+                    {"pid": 30, "directory": r"F:\Projects\Beta"},
+                ]
+            }
+        )
+        self.assertEqual(len(registrations), 1)
+        self.assertEqual(registrations[0].tui_instance_id, "tui_a")
+        self.assertEqual(registrations[0].current_session_id, "ses_root")
+        self.assertFalse(hasattr(registrations[0], "prompt"))
+
+    def test_choose_tui_registration_prefers_current_root_session(self):
+        registrations = [
+            widget.TuiRegistration("tui_a", 10, r"F:\Projects\Alpha", "ses_root"),
+            widget.TuiRegistration("tui_b", 20, r"F:\Projects\Alpha", "ses_other"),
+            widget.TuiRegistration("tui_c", 30, r"F:\Projects\Beta", "ses_root"),
+        ]
+        choice = widget.choose_tui_registration(
+            registrations,
+            directory=r"f:\projects\alpha",
+            root_session_id="ses_root",
+            session_id="ses_child",
+        )
+        self.assertEqual(choice.reason, "ok")
+        self.assertEqual(choice.registration.tui_instance_id, "tui_a")
+
+    def test_choose_tui_registration_rejects_ambiguous_matches(self):
+        registrations = [
+            widget.TuiRegistration("tui_a", 10, r"F:\Projects\Alpha", "ses_other"),
+            widget.TuiRegistration("tui_b", 20, r"F:\Projects\Alpha", "ses_third"),
+            widget.TuiRegistration("tui_c", 30, r"F:\Projects\Alpha", None),
+        ]
+        choice = widget.choose_tui_registration(
+            registrations,
+            directory=r"F:\Projects\Alpha",
+            root_session_id="ses_root",
+            session_id="ses_child",
+        )
+        self.assertEqual(choice.reason, "ambiguous")
+        self.assertIsNone(choice.registration)
+
+    def test_select_session_requires_explicit_acknowledgement(self):
+        from unittest import mock
+
+        client = self._client()
+        with mock.patch.object(client, "rpc", return_value={}):
+            with self.assertRaises(widget.RpcError) as caught:
+                client.select_session("tui_a", "ses_1", "req_1")
+        self.assertEqual(caught.exception.kind, "selection_not_acknowledged")
+
+    def test_choose_tui_registration_reports_missing_tui(self):
+        choice = widget.choose_tui_registration(
+            [widget.TuiRegistration("tui_c", 30, r"F:\Projects\Beta", "ses_root")],
+            directory=r"F:\Projects\Alpha",
+            root_session_id="ses_root",
+            session_id="ses_child",
+        )
+        self.assertEqual(choice.reason, "no_tui")
+        self.assertIsNone(choice.registration)
+
+
 if __name__ == "__main__":
     unittest.main()

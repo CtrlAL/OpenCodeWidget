@@ -1,0 +1,287 @@
+"""Tests for the Aurora widget installer, launcher and user documentation."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parent.parent
+INSTALLER = ROOT / "Install-Widget.ps1"
+START_BAT = ROOT / "start_widget.bat"
+README = ROOT / "README.md"
+REQUIREMENTS = ROOT / "requirements.txt"
+
+
+def read(path: Path) -> str:
+    return path.read_text(encoding="utf-8")
+
+
+def normalized_path(value: str) -> str:
+    if value.lower().startswith("file:///"):
+        value = value[8:]
+    return os.path.normcase(os.path.normpath(value.replace("/", "\\")))
+
+
+def plugin_entry_matches(entry: object, plugin_dir: Path) -> bool:
+    value = entry.get("package") if isinstance(entry, dict) else entry
+    return isinstance(value, str) and normalized_path(value) == normalized_path(
+        str(plugin_dir)
+    )
+
+
+class InstallerSourceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.source = read(INSTALLER)
+
+    def test_copies_runtime_assets_and_plugin_to_widget_directory(self) -> None:
+        self.assertIn("Copy-Item", self.source)
+        for name in ("widget.py", "start_widget.bat", "requirements.txt", "assets", "plugin"):
+            with self.subTest(name=name):
+                self.assertIn(name, self.source)
+        self.assertIn(".config", self.source)
+        self.assertIn("opencode", self.source)
+        self.assertIn("widget", self.source)
+
+    def test_creates_private_venv_and_installs_requirements(self) -> None:
+        for fragment in (".venv", "Scripts", "pythonw.exe", "-m venv", "-m pip install", "requirements.txt"):
+            with self.subTest(fragment=fragment):
+                self.assertIn(fragment, self.source)
+
+    def test_plugin_idempotency_handles_object_form_entries(self) -> None:
+        self.assertIn('"package"', self.source)
+        target = Path("C:/tmp/widget/plugin")
+        self.assertTrue(plugin_entry_matches({"package": str(target)}, target))
+
+    def test_copy_and_venv_steps_are_idempotent(self) -> None:
+        self.assertIn("-Force", self.source)
+        self.assertIn("Test-Path", self.source)
+        self.assertRegex(self.source, r"(?is)Test-Path\s+\$Venv")
+
+    def test_restarts_service_and_announces_one_time_tui_restart(self) -> None:
+        self.assertIn("opencode service restart", self.source)
+        combined = " ".join(self.source.split()).lower()
+        self.assertIn("existing", combined)
+        self.assertIn("tui", combined)
+        self.assertIn("restart", combined)
+        self.assertIn("once", combined)
+
+    def test_does_not_read_or_print_opencode_service_credentials(self) -> None:
+        lowered = self.source.lower()
+        self.assertNotIn("service.json", lowered)
+        self.assertNotIn("authorization", lowered)
+        self.assertNotIn("password", lowered)
+
+
+class PluginConfigMergeTests(unittest.TestCase):
+    """Exercise the real config-merge path with a disposable OpenCode config."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.pwsh = shutil.which("pwsh") or shutil.which("powershell")
+        if cls.pwsh is None:
+            raise AssertionError("pwsh is required to inspect the installer behaviour")
+        if not INSTALLER.exists():
+            raise AssertionError(f"missing installer: {INSTALLER}")
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.plugin_dir = self.root / "plugin"
+        self.plugin_dir.mkdir()
+        self.config_path = self.root / "opencode.json"
+
+    def write_config(self, payload: dict) -> None:
+        self.config_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    def run_installer(self, *extra: str) -> subprocess.CompletedProcess[str]:
+        command = [
+            self.pwsh,
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(INSTALLER),
+            "-ConfigPath",
+            str(self.config_path),
+            "-PluginPath",
+            str(self.plugin_dir),
+            "-ConfigOnly",
+            *extra,
+        ]
+        return subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+            check=False,
+        )
+
+    def backups(self) -> list[Path]:
+        return sorted(self.root.glob(self.config_path.name + ".bak.*"))
+
+    def test_merge_preserves_existing_plugins_and_other_settings(self) -> None:
+        secret_marker = "__TEST_SECRET_DO_NOT_ECHO__"
+        existing = {"package": "other-plugin", "options": {"enabled": True}}
+        self.write_config(
+            {
+                "plugins": ["existing-plugin", existing],
+                "theme": "aurora",
+                "secret_marker": secret_marker,
+            }
+        )
+
+        result = self.run_installer()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn(secret_marker, result.stdout + result.stderr)
+
+        merged = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(merged["theme"], "aurora")
+        self.assertEqual(merged["secret_marker"], secret_marker)
+        self.assertIn("existing-plugin", merged["plugins"])
+        self.assertIn(existing, merged["plugins"])
+        self.assertEqual(
+            sum(plugin_entry_matches(entry, self.plugin_dir) for entry in merged["plugins"]),
+            1,
+        )
+
+    def test_second_run_is_idempotent_and_keeps_one_timestamped_backup(self) -> None:
+        original = '{\n  "plugins": ["existing-plugin"],\n  "theme": "aurora"\n}'
+        self.config_path.write_text(original, encoding="utf-8")
+
+        first = self.run_installer()
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        backups = self.backups()
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_text(encoding="utf-8"), original)
+
+        second = self.run_installer()
+        self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+        self.assertEqual(len(self.backups()), 1)
+
+        merged = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(merged["plugins"].count("existing-plugin"), 1)
+        self.assertEqual(
+            sum(plugin_entry_matches(entry, self.plugin_dir) for entry in merged["plugins"]),
+            1,
+        )
+
+    def test_missing_config_is_created_with_the_local_plugin(self) -> None:
+        result = self.run_installer()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(self.config_path.exists())
+
+        created = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(len(created["plugins"]), 1)
+        self.assertTrue(plugin_entry_matches(created["plugins"][0], self.plugin_dir))
+        self.assertEqual(self.backups(), [])
+
+    def test_jsonc_config_with_comments_is_backed_up_and_merged(self) -> None:
+        config = self.root / "opencode.jsonc"
+        original = (
+            '{\n  // keep this comment in the backup\n  "plugins": ["existing-plugin"],\n}'
+        )
+        config.write_text(original, encoding="utf-8")
+
+        result = subprocess.run(
+            [
+                self.pwsh,
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(INSTALLER),
+                "-ConfigPath",
+                str(config),
+                "-PluginPath",
+                str(self.plugin_dir),
+                "-ConfigOnly",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        backups = sorted(self.root.glob(config.name + ".bak.*"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_text(encoding="utf-8"), original)
+
+        merged = json.loads(config.read_text(encoding="utf-8"))
+        self.assertIn("existing-plugin", merged["plugins"])
+        self.assertTrue(
+            any(plugin_entry_matches(entry, self.plugin_dir) for entry in merged["plugins"])
+        )
+
+
+class LauncherTests(unittest.TestCase):
+    def test_private_venv_pythonw_is_the_primary_launcher(self) -> None:
+        source = read(START_BAT)
+        self.assertIn(
+            r"%USERPROFILE%\.config\opencode\widget\.venv\Scripts\pythonw.exe",
+            source,
+        )
+        self.assertRegex(source, r"(?i)if\s+exist")
+        self.assertIn("start \"\"", source)
+
+    def test_falls_back_to_system_gui_launchers_without_a_console(self) -> None:
+        source = read(START_BAT).lower()
+        self.assertIn("pyw.exe", source)
+        self.assertIn("pythonw.exe", source)
+        self.assertNotRegex(source, r"(?<!w)python\.exe")
+        self.assertGreaterEqual(source.count("start \"\""), 2)
+
+
+class DocumentationTests(unittest.TestCase):
+    def test_readme_documents_install_and_uninstall(self) -> None:
+        source = read(README)
+        self.assertIn("Install-Widget.ps1", source)
+        self.assertRegex(source, r"(?i)uninstall")
+        self.assertIn(".config\\opencode\\widget", source)
+        self.assertRegex(source, r"(?i)(remove|delete).*plugin")
+        self.assertRegex(source, r"(?i)backup")
+
+    def test_readme_documents_privacy_guarantees(self) -> None:
+        source = read(README).lower()
+        self.assertIn("credentials", source)
+        self.assertIn("conversation content", source)
+        self.assertRegex(source, r"never (log|store|retain)")
+
+    def test_readme_documents_exact_switch_fallback_and_one_time_tui_restart(self) -> None:
+        source = read(README).lower()
+        self.assertIn("exact", source)
+        self.assertIn("fallback", source)
+        self.assertRegex(source, r"restart.{0,80}once|once.{0,80}restart")
+        self.assertIn("tui", source)
+
+    def test_readme_documents_diagnostics(self) -> None:
+        source = read(README)
+        for fragment in (
+            "--probe",
+            "--dump-state",
+            "QT_QPA_PLATFORM=offscreen",
+            "python -m unittest discover -s tests",
+            "npm test --prefix plugin",
+        ):
+            with self.subTest(fragment=fragment):
+                self.assertIn(fragment, source)
+
+    def test_requirements_use_the_supported_pyside6_range(self) -> None:
+        self.assertIn("PySide6>=6.8,<7", read(REQUIREMENTS))
+
+
+if __name__ == "__main__":
+    unittest.main()
