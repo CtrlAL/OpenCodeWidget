@@ -446,6 +446,10 @@ class SessionStore:
         data = event.get("data")
         if not isinstance(data, dict):
             return set()
+        if event_type in {"form.created", "form.replied", "form.cancelled"} and not data.get(
+            "sessionID"
+        ):
+            return set()
         session_id = data.get("sessionID") or data.get("id")
         if not session_id or (
             event_type in {"session.created", "session.updated"} and "sessionID" not in data
@@ -470,7 +474,7 @@ class SessionStore:
         if event_type == "session.status":
             raw_status = data.get("status") or {}
             status = raw_status.get("type") if isinstance(raw_status, dict) else raw_status
-            was_busy = state.status == "busy"
+            was_busy = state.active or bool(state.tools)
             if status == "busy":
                 state.active = True
                 state.retrying = False

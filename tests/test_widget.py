@@ -348,15 +348,15 @@ class SessionStoreTests(unittest.TestCase):
             "data": {
                 "id": "form_1",
                 "sessionID": "ses_1",
-                "answer": "secret",
-                "form": {"content": "secret"},
+                "ignored_payload": "ignored-marker",
             },
         }
         self.store.apply_event("http://127.0.0.1:1", created)
         self.assertEqual(self.store.apply_event("http://127.0.0.1:1", replied), set())
         state = self.store.get("http://127.0.0.1:1", "ses_1")
         self.assertEqual(state.pending_questions, set())
-        self.assertNotIn("secret", str(self.store.safe_snapshot()))
+        self.assertNotIn("ignored-marker", str(vars(state)))
+        self.assertNotIn("ignored-marker", str(self.store.safe_snapshot()))
 
     def test_form_cancelled_clears_question(self):
         created = {
@@ -376,6 +376,70 @@ class SessionStoreTests(unittest.TestCase):
             self.store.get("http://127.0.0.1:1", "ses_1").pending_questions,
             set(),
         )
+
+    def test_form_created_without_session_id_does_not_create_state(self):
+        event = {"type": "form.created", "data": {"id": "form_1", "kind": "question"}}
+        self.assertEqual(self.store.apply_event("http://127.0.0.1:1", event), set())
+        self.assertIsNone(self.store.find("http://127.0.0.1:1", "form_1"))
+        self.assertEqual(self.store.safe_snapshot(), [])
+
+    def test_form_created_with_non_question_kind_is_ignored(self):
+        event = {
+            "type": "form.created",
+            "data": {"id": "form_1", "sessionID": "ses_1", "kind": "other"},
+        }
+        self.assertEqual(self.store.apply_event("http://127.0.0.1:1", event), set())
+        state = self.store.get("http://127.0.0.1:1", "ses_1")
+        self.assertEqual(state.pending_questions, set())
+        self.assertEqual(state.status, "idle")
+
+    def test_reply_keeps_other_pending_questions_in_same_session(self):
+        def created(form_id):
+            return {
+                "type": "form.created",
+                "data": {"id": form_id, "sessionID": "ses_1", "kind": "question"},
+            }
+
+        def replied(form_id):
+            return {
+                "type": "form.replied",
+                "data": {"id": form_id, "sessionID": "ses_1"},
+            }
+
+        self.assertEqual(
+            self.store.apply_event("http://127.0.0.1:1", created("form_1")),
+            {"question"},
+        )
+        self.assertEqual(
+            self.store.apply_event("http://127.0.0.1:1", created("form_2")),
+            {"question"},
+        )
+        self.store.apply_event("http://127.0.0.1:1", replied("form_1"))
+        state = self.store.get("http://127.0.0.1:1", "ses_1")
+        self.assertEqual(state.pending_questions, {"form_2"})
+        self.assertEqual(state.status, "question")
+        self.store.apply_event("http://127.0.0.1:1", replied("form_2"))
+        self.assertEqual(state.pending_questions, set())
+
+    def test_idle_while_question_pending_still_emits_completed(self):
+        busy = {
+            "type": "session.status",
+            "data": {"sessionID": "ses_1", "status": {"type": "busy"}},
+        }
+        created = {
+            "type": "form.created",
+            "data": {"id": "form_1", "sessionID": "ses_1", "kind": "question"},
+        }
+        idle = {
+            "type": "session.status",
+            "data": {"sessionID": "ses_1", "status": {"type": "idle"}},
+        }
+        self.store.apply_event("http://127.0.0.1:1", busy)
+        self.assertEqual(self.store.apply_event("http://127.0.0.1:1", created), {"question"})
+        self.assertEqual(self.store.apply_event("http://127.0.0.1:1", idle), {"completed"})
+        state = self.store.get("http://127.0.0.1:1", "ses_1")
+        self.assertEqual(state.pending_questions, {"form_1"})
+        self.assertEqual(state.status, "question")
 
 
 class SessionStateTests(unittest.TestCase):
