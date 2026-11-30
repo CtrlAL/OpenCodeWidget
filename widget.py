@@ -539,23 +539,48 @@ class SessionStore:
                 state.pending_questions.discard(str(form_id))
         return signals
 
-    def visible_rows(self, now: float | None = None) -> list[DisplayRow]:
+    def _has_open_ancestor(self, state: SessionState, root_ids: set[str]) -> bool:
+        seen = {state.session_id}
+        parent_id = state.parent_id
+        while parent_id and parent_id not in seen:
+            if parent_id in root_ids:
+                return True
+            seen.add(parent_id)
+            parent = self.find(state.server_url, parent_id)
+            parent_id = parent.parent_id if parent else None
+        return False
+
+    def visible_rows(
+        self, tuis: Iterable[TuiRegistration] = (), now: float | None = None
+    ) -> list[DisplayRow]:
         now = time.time() if now is None else now
+        root_ids = {
+            registration.current_session_id
+            for registration in tuis
+            if registration.current_session_id
+        }
         visible: set[tuple[str, str]] = set()
         for key, state in self._sessions.items():
-            if (
+            if root_ids:
+                is_open_root = state.session_id in root_ids and not state.parent_id
+                if not (is_open_root or self._has_open_ancestor(state, root_ids)):
+                    continue
+            elif not (
                 state.status != "idle"
                 or (state.last_active and now - state.last_active <= self.retention_seconds)
             ):
-                visible.add(key)
-                parent_id = state.parent_id
-                while parent_id:
-                    parent_key = (state.server_url, parent_id)
-                    parent = self._sessions.get(parent_key)
-                    if not parent:
-                        break
-                    visible.add(parent_key)
-                    parent_id = parent.parent_id
+                continue
+            visible.add(key)
+            seen = {state.session_id}
+            parent_id = state.parent_id
+            while parent_id and parent_id not in seen:
+                parent_key = (state.server_url, parent_id)
+                parent = self._sessions.get(parent_key)
+                if not parent:
+                    break
+                visible.add(parent_key)
+                seen.add(parent_id)
+                parent_id = parent.parent_id
 
         children: dict[tuple[str, str], list[SessionState]] = {}
         roots: list[SessionState] = []
@@ -802,7 +827,9 @@ class OpenCodeClient:
             raise RpcError("selection_not_acknowledged")
         return output
 
-    def bootstrap(self) -> tuple[
+    def bootstrap(
+        self, root_ids: Iterable[str] | None = None
+    ) -> tuple[
         list[dict[str, Any]],
         set[str],
         dict[str, list[dict[str, Any]]],
@@ -811,6 +838,7 @@ class OpenCodeClient:
         active_response = self.get_json("/api/session/active")
         active_data = active_response.get("data") or {}
         active_ids = set(active_data) if isinstance(active_data, dict) else set()
+        wanted = active_ids | set(root_ids or ())
         sessions: dict[str, dict[str, Any]] = {}
 
         def fetch_session(session_id: str) -> None:
@@ -825,7 +853,7 @@ class OpenCodeClient:
             if parent_id:
                 fetch_session(str(parent_id))
 
-        for session_id in active_ids:
+        for session_id in wanted:
             fetch_session(session_id)
 
         messages: dict[str, list[dict[str, Any]]] = {}
@@ -1153,7 +1181,16 @@ class EventWorker(threading.Thread):
         delay = 1
         while not self.stop_event.is_set():
             try:
-                snapshot = client.bootstrap()
+                try:
+                    tuis = client.list_tuis()
+                except Exception:
+                    tuis = []
+                self.output.put(("tuis", self.endpoint.url, tuis))
+                snapshot = client.bootstrap(
+                    root_ids=[
+                        tui.current_session_id for tui in tuis if tui.current_session_id
+                    ]
+                )
                 self.output.put(("bootstrap", self.endpoint.url, snapshot))
                 with client.request("/api/event", timeout=65) as response:
                     delay = 1
@@ -1587,6 +1624,7 @@ class AuroraWindow(QWidget):
         _enable_acrylic(self)
 
         self.store = SessionStore()
+        self.tui_roots: list[TuiRegistration] = []
         self.events: queue.Queue[tuple[str, str, Any]] = queue.Queue()
         self.stop_event = threading.Event()
         self.workers: dict[str, EventWorker] = {}
@@ -1751,6 +1789,9 @@ class AuroraWindow(QWidget):
                         self.connection_message = ""
                         for endpoint in endpoints:
                             self._start_worker(endpoint)
+                elif kind == "tuis":
+                    self.tui_roots = list(payload)
+                    self.connection_message = "" if payload else "Plugin not loaded in any TUI"
                 elif kind == "bootstrap":
                     sessions, active_ids, messages, permissions = payload
                     self.store.bootstrap(
@@ -1775,7 +1816,7 @@ class AuroraWindow(QWidget):
         self._render()
 
     def _render(self) -> None:
-        self.sync_rows(self.store.visible_rows())
+        self.sync_rows(self.store.visible_rows(self.tui_roots))
 
     def sync_rows(
         self, rows: list[DisplayRow], now: float | None = None

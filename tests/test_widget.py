@@ -324,6 +324,25 @@ class SessionStoreTests(unittest.TestCase):
         self.assertEqual([row.session_id for row in rows], ["ses_root", "ses_child"])
         self.assertEqual([row.depth for row in rows], [0, 1])
 
+    def test_visible_rows_use_tui_current_sessions_as_roots(self):
+        self.store.bootstrap(
+            self.server,
+            sessions=[
+                {"id": "ses_open", "title": "Open", "location": {"directory": "C:/p"}},
+                {"id": "ses_child", "parentID": "ses_open", "title": "Child"},
+                {"id": "ses_active", "title": "Active elsewhere"},
+            ],
+            active_ids={"ses_active"},
+            messages={},
+            permissions={},
+        )
+        tuis = [
+            widget.TuiRegistration("tui_1", 10, "C:/p", "ses_open"),
+            widget.TuiRegistration("tui_2", 11, "C:/p", "ses_open"),
+        ]
+        rows = self.store.visible_rows(tuis)
+        self.assertEqual([row.session_id for row in rows], ["ses_open", "ses_child"])
+
     def test_form_created_emits_question_signal_once(self):
         event = {
             "type": "form.created",
@@ -558,6 +577,28 @@ class NavigationTests(unittest.TestCase):
 
         self.assertEqual(caught.exception.kind, "target_not_found")
         self.assertNotIn("private prompt text", str(caught.exception))
+
+    def test_bootstrap_fetches_tui_roots_even_when_idle(self):
+        client = self._client()
+
+        def response(path):
+            if path == "/api/session/active":
+                return {"data": {"ses_active": {"type": "idle"}}}
+            if path == "/api/session/ses_open":
+                return {
+                    "data": {
+                        "id": "ses_open",
+                        "location": {"directory": "C:/p"},
+                    }
+                }
+            return {"data": []}
+
+        with mock.patch.object(client, "get_json", side_effect=response) as get_json:
+            sessions, active_ids, _, _ = client.bootstrap(root_ids=["ses_open"])
+
+        self.assertEqual([item["id"] for item in sessions], ["ses_open"])
+        self.assertEqual(active_ids, {"ses_active"})
+        get_json.assert_any_call("/api/session/ses_open")
 
     def test_parse_tui_registrations_keeps_only_routing_metadata(self):
         registrations = widget.parse_tui_registrations(
