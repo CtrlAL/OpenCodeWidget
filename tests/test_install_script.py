@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import wave
 
 ROOT = Path(__file__).resolve().parent.parent
 INSTALLER = ROOT / "Install-Widget.ps1"
@@ -47,6 +48,25 @@ class InstallerSourceTests(unittest.TestCase):
         self.assertIn(".config", self.source)
         self.assertIn("opencode", self.source)
         self.assertIn("widget", self.source)
+
+    def test_bundles_sounds_and_copies_assets_recursively(self) -> None:
+        sounds = ROOT / "assets" / "sounds"
+        for name in ("question.wav", "completed.wav"):
+            path = sounds / name
+            with self.subTest(name=name):
+                self.assertTrue(path.is_file(), f"missing sound asset: {path}")
+                self.assertLess(path.stat().st_size, 10 * 1024)
+                with wave.open(str(path), "rb") as audio:
+                    self.assertEqual(audio.getnchannels(), 1)
+                    self.assertEqual(audio.getsampwidth(), 2)
+                    self.assertEqual(audio.getframerate(), 22050)
+
+        match = re.search(r"(?ms)^function Copy-Runtime \{.*?^\}", self.source)
+        self.assertIsNotNone(match, "Copy-Runtime function missing")
+        copy_runtime = match.group(0)
+        self.assertIn('"assets"', copy_runtime)
+        self.assertIn("Copy-Item", copy_runtime)
+        self.assertIn("-Recurse", copy_runtime)
 
     def test_creates_private_venv_and_installs_requirements(self) -> None:
         for fragment in (".venv", "Scripts", "pythonw.exe", "-m venv", "-m pip install", "requirements.txt"):

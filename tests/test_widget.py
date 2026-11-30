@@ -797,5 +797,52 @@ class NavigationThreadingTests(unittest.TestCase):
         show.assert_called_once_with(message)
 
 
+class SoundPlayerTests(unittest.TestCase):
+    def test_plays_each_kind_once_per_session_within_cooldown(self):
+        winsound = mock.Mock(SND_FILENAME=0x00020000, SND_ASYNC=0x0001)
+        player = widget.SoundPlayer(
+            paths={"question": "question.wav", "completed": "completed.wav"},
+            muted=lambda: False,
+            focused=lambda: False,
+            winsound_module=winsound,
+        )
+
+        self.assertTrue(player.play("question", "ses_1", now=100.0))
+        self.assertFalse(player.play("question", "ses_1", now=100.5))
+        self.assertTrue(player.play("question", "ses_2", now=100.5))
+        winsound.PlaySound.assert_any_call(
+            "question.wav", winsound.SND_FILENAME | winsound.SND_ASYNC
+        )
+
+    def test_mute_and_focus_suppress_sound(self):
+        winsound = mock.Mock()
+        muted_player = widget.SoundPlayer(
+            paths={"question": "q.wav"},
+            muted=lambda: True,
+            focused=lambda: False,
+            winsound_module=winsound,
+        )
+        focused_player = widget.SoundPlayer(
+            paths={"question": "q.wav"},
+            muted=lambda: False,
+            focused=lambda: True,
+            winsound_module=winsound,
+        )
+
+        self.assertFalse(muted_player.play("question", "ses_1", now=1.0))
+        self.assertFalse(focused_player.play("question", "ses_1", now=1.0))
+        winsound.PlaySound.assert_not_called()
+
+    def test_missing_winsound_does_not_crash(self):
+        player = widget.SoundPlayer(
+            paths={"question": "q.wav"},
+            muted=lambda: False,
+            focused=lambda: False,
+            winsound_module=None,
+        )
+
+        self.assertFalse(player.play("question", "ses_1", now=1.0))
+
+
 if __name__ == "__main__":
     unittest.main()

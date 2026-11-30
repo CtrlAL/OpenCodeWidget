@@ -22,7 +22,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -1418,6 +1418,45 @@ class StatusRing(QWidget):
                 painter.drawArc(bounds, int(-self.angle * 16), 112 * 16)
         finally:
             painter.end()
+
+
+class SoundPlayer:
+    """Play short notification tones with per-session debouncing.
+
+    ``winsound_module`` defaults to the platform module; pass ``None`` to
+    disable playback entirely (unsupported platforms and tests).
+    """
+
+    def __init__(
+        self,
+        paths: dict[str, str],
+        muted: Callable[[], bool],
+        focused: Callable[[], bool],
+        winsound_module: Any = winsound,
+        cooldown: float = 0.75,
+    ) -> None:
+        self.paths = paths
+        self.muted = muted
+        self.focused = focused
+        self.winsound = winsound_module
+        self.cooldown = cooldown
+        self.last_played: dict[tuple[str, str], float] = {}
+
+    def play(self, kind: str, session_id: str, now: float | None = None) -> bool:
+        if self.winsound is None or kind not in self.paths:
+            return False
+        if self.muted() or self.focused():
+            return False
+        current = time.time() if now is None else now
+        key = (session_id, kind)
+        if current - self.last_played.get(key, float("-inf")) < self.cooldown:
+            return False
+        self.last_played[key] = current
+        self.winsound.PlaySound(
+            self.paths[kind],
+            self.winsound.SND_FILENAME | self.winsound.SND_ASYNC,
+        )
+        return True
 
 
 class SessionCard(QFrame):
