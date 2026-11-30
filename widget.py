@@ -554,15 +554,17 @@ class SessionStore:
         self, tuis: Iterable[TuiRegistration] = (), now: float | None = None
     ) -> list[DisplayRow]:
         now = time.time() if now is None else now
+        tui_list = list(tuis)
+        has_tuis = bool(tui_list)
         root_ids = {
             registration.current_session_id
-            for registration in tuis
+            for registration in tui_list
             if registration.current_session_id
         }
         visible: set[tuple[str, str]] = set()
         for key, state in self._sessions.items():
-            if root_ids:
-                is_open_root = state.session_id in root_ids and not state.parent_id
+            if has_tuis:
+                is_open_root = state.session_id in root_ids
                 if not (is_open_root or self._has_open_ancestor(state, root_ids)):
                     continue
             elif not (
@@ -1184,13 +1186,17 @@ class EventWorker(threading.Thread):
                 try:
                     tuis = client.list_tuis()
                 except Exception:
-                    tuis = []
-                self.output.put(("tuis", self.endpoint.url, tuis))
-                snapshot = client.bootstrap(
-                    root_ids=[
-                        tui.current_session_id for tui in tuis if tui.current_session_id
-                    ]
-                )
+                    self.output.put(("tuis_error", self.endpoint.url, None))
+                    snapshot = client.bootstrap()
+                else:
+                    self.output.put(("tuis", self.endpoint.url, tuis))
+                    snapshot = client.bootstrap(
+                        root_ids=[
+                            tui.current_session_id
+                            for tui in tuis
+                            if tui.current_session_id
+                        ]
+                    )
                 self.output.put(("bootstrap", self.endpoint.url, snapshot))
                 with client.request("/api/event", timeout=65) as response:
                     delay = 1
@@ -1792,6 +1798,8 @@ class AuroraWindow(QWidget):
                 elif kind == "tuis":
                     self.tui_roots = list(payload)
                     self.connection_message = "" if payload else "Plugin not loaded in any TUI"
+                elif kind == "tuis_error":
+                    self.connection_message = "Reconnecting…"
                 elif kind == "bootstrap":
                     sessions, active_ids, messages, permissions = payload
                     self.store.bootstrap(

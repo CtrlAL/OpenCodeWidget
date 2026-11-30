@@ -343,6 +343,38 @@ class SessionStoreTests(unittest.TestCase):
         rows = self.store.visible_rows(tuis)
         self.assertEqual([row.session_id for row in rows], ["ses_open", "ses_child"])
 
+    def test_visible_rows_with_tui_without_current_session_hides_active_sessions(self):
+        self.store.bootstrap(
+            self.server,
+            sessions=[self.session],
+            active_ids={"ses_root"},
+            messages={},
+            permissions={},
+        )
+        tuis = [widget.TuiRegistration("tui_1", 10, "C:/p", None)]
+        self.assertEqual(self.store.visible_rows(tuis), [])
+
+    def test_visible_rows_keeps_ancestors_for_tui_on_child_session(self):
+        child = {
+            "id": "ses_child",
+            "parentID": "ses_root",
+            "title": "Worker",
+            "location": {"directory": r"F:\Projects\Alpha"},
+        }
+        self.store.bootstrap(
+            self.server,
+            sessions=[child, self.session],
+            active_ids=set(),
+            messages={},
+            permissions={},
+        )
+        tuis = [
+            widget.TuiRegistration("tui_1", 10, r"F:\Projects\Alpha", "ses_child")
+        ]
+        rows = self.store.visible_rows(tuis)
+        self.assertEqual([row.session_id for row in rows], ["ses_root", "ses_child"])
+        self.assertEqual([row.depth for row in rows], [0, 1])
+
     def test_form_created_emits_question_signal_once(self):
         event = {
             "type": "form.created",
@@ -750,6 +782,18 @@ class NavigationThreadingTests(unittest.TestCase):
         ids = [self._captured_snapshot().request_id for _ in range(25)]
         self.assertEqual(len(set(ids)), len(ids))
         self.assertTrue(all(uuid.UUID(value).version == 4 for value in ids))
+
+    def test_tuis_error_keeps_known_roots_and_reports_reconnecting(self) -> None:
+        known = [
+            widget.TuiRegistration("tui_a", 10, r"F:\Projects\Alpha", "ses_child")
+        ]
+        self.window.tui_roots = list(known)
+        self.window.connection_message = ""
+        self.window.events.put(("tuis_error", self.server, None))
+        with mock.patch.object(self.window, "_render"):
+            self.window._drain_events()
+        self.assertEqual(self.window.tui_roots, known)
+        self.assertEqual(self.window.connection_message, "Reconnecting…")
 
     def test_worker_uses_snapshot_without_touching_store_or_clients(self) -> None:
         snapshot = self._captured_snapshot()
