@@ -80,6 +80,8 @@ ICON_SIZE = 24
 RING_SIZE = 28
 CARD_HEIGHT = 52
 DROPDOWN_ROW_HEIGHT = 34
+NAVIGATION_SUCCESS_MESSAGE = "Точный переход выполнен"
+NAVIGATION_FAILURE_MESSAGE = "Точный переход недоступен"
 STATUS_COLORS = {
     "busy": "#56d77a",
     "question": "#e7b955",
@@ -2220,12 +2222,10 @@ class AuroraWindow(QWidget):
         return root
 
     @staticmethod
-    def _focus_window(snapshot: NavigationSnapshot, tui_pid: int | None) -> int:
-        window = None
-        if tui_pid is not None:
-            window = choose_terminal_window(list_processes(), list_windows(), tui_pid)
-        if window is None:
-            window = resolve_terminal_window(snapshot.directory, snapshot.title)
+    def _focus_window(_snapshot: NavigationSnapshot, tui_pid: int | None) -> int:
+        if tui_pid is None:
+            return 0
+        window = choose_terminal_window(list_processes(), list_windows(), tui_pid)
         return window.hwnd if window else 0
 
     def _queue_navigation(
@@ -2240,25 +2240,19 @@ class AuroraWindow(QWidget):
         client = snapshot.client
         if client is None:
             self._queue_navigation(
-                snapshot,
-                snapshot.tui_pid,
-                "Exact switch unavailable: service client missing",
+                snapshot, snapshot.tui_pid, NAVIGATION_FAILURE_MESSAGE
             )
             return
         try:
             registrations = client.list_tuis()
         except RpcError:
             self._queue_navigation(
-                snapshot,
-                snapshot.tui_pid,
-                "Exact switch unavailable: plugin not loaded",
+                snapshot, snapshot.tui_pid, NAVIGATION_FAILURE_MESSAGE
             )
             return
         if not snapshot.tui_instance_id:
             self._queue_navigation(
-                snapshot,
-                snapshot.tui_pid,
-                "Exact switch unavailable: no TUI selected from this card",
+                snapshot, snapshot.tui_pid, NAVIGATION_FAILURE_MESSAGE
             )
             return
 
@@ -2272,9 +2266,7 @@ class AuroraWindow(QWidget):
         )
         if registration is None:
             self._queue_navigation(
-                snapshot,
-                snapshot.tui_pid,
-                "Exact switch unavailable: selected TUI is no longer registered",
+                snapshot, snapshot.tui_pid, NAVIGATION_FAILURE_MESSAGE
             )
             return
 
@@ -2285,11 +2277,9 @@ class AuroraWindow(QWidget):
                     snapshot.session_id,
                     snapshot.request_id,
                 )
-            except RpcError as error:
+            except RpcError:
                 self._queue_navigation(
-                    snapshot,
-                    snapshot.tui_pid,
-                    f"Exact switch unavailable: {error.kind}",
+                    snapshot, snapshot.tui_pid, NAVIGATION_FAILURE_MESSAGE
                 )
                 return
         self._queue_navigation(snapshot, registration.pid, "")
@@ -2303,11 +2293,8 @@ class AuroraWindow(QWidget):
     ) -> None:
         if hwnd:
             activate_window(hwnd)
-        fallback_message = (
-            message or "Exact switch unavailable; terminal not uniquely identified"
-        )
         self._show_transient(
-            "Switched to exact session" if not message else fallback_message
+            NAVIGATION_SUCCESS_MESSAGE if not message else NAVIGATION_FAILURE_MESSAGE
         )
 
     def _show_transient(self, message: str) -> None:

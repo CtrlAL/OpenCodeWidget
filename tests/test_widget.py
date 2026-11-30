@@ -980,6 +980,9 @@ class NavigationThreadingTests(unittest.TestCase):
         with (
             mock.patch.object(widget, "list_processes", return_value=processes),
             mock.patch.object(widget, "list_windows", return_value=windows),
+            mock.patch.object(
+                widget, "choose_terminal_window", wraps=widget.choose_terminal_window
+            ) as choose,
             mock.patch.object(widget, "resolve_terminal_window") as resolve,
         ):
             self.window._navigate_to_session(snapshot)
@@ -987,6 +990,8 @@ class NavigationThreadingTests(unittest.TestCase):
         client.select_session.assert_called_once_with(
             "tui_a", "ses_child", snapshot.request_id
         )
+        choose.assert_called_once()
+        self.assertEqual(choose.call_args.args[2], 4242)
         resolve.assert_not_called()
         self.assertEqual(
             self.window.events.get_nowait(),
@@ -1008,11 +1013,16 @@ class NavigationThreadingTests(unittest.TestCase):
         with (
             mock.patch.object(widget, "list_processes", return_value=processes),
             mock.patch.object(widget, "list_windows", return_value=windows),
+            mock.patch.object(
+                widget, "choose_terminal_window", wraps=widget.choose_terminal_window
+            ) as choose,
             mock.patch.object(widget, "resolve_terminal_window") as resolve,
         ):
             self.window._navigate_to_session(snapshot)
 
         client.select_session.assert_not_called()
+        choose.assert_called_once()
+        self.assertEqual(choose.call_args.args[2], 5151)
         resolve.assert_not_called()
         self.assertEqual(
             self.window.events.get_nowait(),
@@ -1026,12 +1036,11 @@ class NavigationThreadingTests(unittest.TestCase):
             widget.TuiRegistration("tui_other", 99, r"F:\Projects\Alpha", "ses_root")
         ]
         snapshot = dataclasses.replace(snapshot, client=client)
-        fallback = widget.WindowInfo(77, 30, "Alpha - Windows Terminal")
         with (
             mock.patch.object(widget, "list_processes", return_value=[]),
             mock.patch.object(widget, "list_windows", return_value=[]),
             mock.patch.object(
-                widget, "choose_terminal_window", return_value=fallback
+                widget, "choose_terminal_window", wraps=widget.choose_terminal_window
             ) as choose,
             mock.patch.object(widget, "resolve_terminal_window") as resolve,
         ):
@@ -1044,19 +1053,16 @@ class NavigationThreadingTests(unittest.TestCase):
         _, _, payload = self.window.events.get_nowait()
         _, tui_pid, hwnd, message = payload
         self.assertEqual(tui_pid, 4242)
-        self.assertEqual(hwnd, 77)
-        self.assertTrue(message.startswith("Exact switch unavailable"))
-        for secret in ("tui_a", "tui_other", "Alpha", r"F:\Projects\Alpha", "4242"):
-            self.assertNotIn(secret, message)
+        self.assertEqual(hwnd, 0)
+        self.assertEqual(message, "Точный переход недоступен")
 
         with (
             mock.patch.object(widget, "activate_window") as activate,
             mock.patch.object(self.window, "_show_transient") as show,
         ):
             self.window._apply_navigation(*payload)
-        activate.assert_called_once_with(77)
-        show.assert_called_once()
-        self.assertNotEqual(show.call_args.args[0], "Switched to exact session")
+        activate.assert_not_called()
+        show.assert_called_once_with("Точный переход недоступен")
 
     def test_worker_rejects_empty_tui_id_without_false_success(self) -> None:
         snapshot = self._captured_snapshot(tui_id="", tui_pid=None)
@@ -1065,34 +1071,44 @@ class NavigationThreadingTests(unittest.TestCase):
             widget.TuiRegistration("tui_a", 4242, r"F:\Projects\Alpha", "ses_root")
         ]
         snapshot = dataclasses.replace(snapshot, client=client)
-        with mock.patch.object(widget, "resolve_terminal_window", return_value=None):
+        with (
+            mock.patch.object(widget, "list_processes", return_value=[]),
+            mock.patch.object(widget, "list_windows", return_value=[]),
+            mock.patch.object(
+                widget, "choose_terminal_window", wraps=widget.choose_terminal_window
+            ) as choose,
+            mock.patch.object(widget, "resolve_terminal_window") as resolve,
+        ):
             self.window._navigate_to_session(snapshot)
 
         client.select_session.assert_not_called()
+        choose.assert_not_called()
+        resolve.assert_not_called()
         _, _, payload = self.window.events.get_nowait()
-        _, tui_pid, _, message = payload
+        _, tui_pid, hwnd, message = payload
         self.assertIsNone(tui_pid)
-        self.assertTrue(message.startswith("Exact switch unavailable"))
+        self.assertEqual(hwnd, 0)
+        self.assertEqual(message, "Точный переход недоступен")
 
     def test_worker_falls_back_when_exact_switch_unavailable(self) -> None:
         snapshot = self._captured_snapshot()
         client = mock.Mock()
         client.list_tuis.side_effect = widget.RpcError("plugin_unavailable")
         snapshot = dataclasses.replace(snapshot, client=client)
-        fallback = widget.WindowInfo(77, 30, "Alpha - Windows Terminal")
-        with mock.patch.object(
-            widget, "resolve_terminal_window", return_value=fallback
-        ) as resolve:
+        with (
+            mock.patch.object(widget, "list_processes", return_value=[]),
+            mock.patch.object(widget, "list_windows", return_value=[]),
+            mock.patch.object(widget, "resolve_terminal_window") as resolve,
+        ):
             self.window._navigate_to_session(snapshot)
 
-        resolve.assert_called_once_with(r"F:\Projects\Alpha", "Worker")
+        resolve.assert_not_called()
         _, server_url, payload = self.window.events.get_nowait()
         _, tui_pid, hwnd, message = payload
         self.assertEqual(server_url, self.server)
         self.assertIsNone(tui_pid)
-        self.assertEqual(hwnd, 77)
-        self.assertIn("Exact switch unavailable", message)
-        self.assertNotIn("Alpha", message)
+        self.assertEqual(hwnd, 0)
+        self.assertEqual(message, "Точный переход недоступен")
 
     def test_apply_navigation_only_activates_the_queued_hwnd(self) -> None:
         snapshot = self._captured_snapshot()
@@ -1107,7 +1123,7 @@ class NavigationThreadingTests(unittest.TestCase):
         processes.assert_not_called()
         resolve.assert_not_called()
         activate.assert_called_once_with(99)
-        show.assert_called_once_with("Switched to exact session")
+        show.assert_called_once_with("Точный переход выполнен")
 
     def test_apply_navigation_reports_fallback_without_exact_switch(self) -> None:
         snapshot = self._captured_snapshot()
@@ -1118,13 +1134,14 @@ class NavigationThreadingTests(unittest.TestCase):
             mock.patch.object(widget, "activate_window") as activate,
             mock.patch.object(self.window, "_show_transient") as show,
         ):
-            # A last-known PID must not be mistaken for a successful exact switch.
+            # A last-known PID must not be mistaken for a successful exact switch,
+            # and internal reasons must never reach the UI.
             self.window._apply_navigation(snapshot, 4242, 77, message)
 
         processes.assert_not_called()
         resolve.assert_not_called()
         activate.assert_called_once_with(77)
-        show.assert_called_once_with(message)
+        show.assert_called_once_with("Точный переход недоступен")
 
 
 class SoundPlayerTests(unittest.TestCase):
