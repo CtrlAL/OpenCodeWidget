@@ -521,6 +521,18 @@ class SessionStore:
             state.error = True
             state.active = False
             state.highlight_until = now + 2.0
+        elif event_type == "form.created":
+            form_id = data.get("id")
+            if data.get("kind") == "question" and form_id:
+                if str(form_id) not in state.pending_questions:
+                    state.pending_questions.add(str(form_id))
+                    state.highlight_until = now + 2.0
+                    signals.add("question")
+                state.last_active = now
+        elif event_type in {"form.replied", "form.cancelled"}:
+            form_id = data.get("id")
+            if form_id:
+                state.pending_questions.discard(str(form_id))
         return signals
 
     def visible_rows(self, now: float | None = None) -> list[DisplayRow]:

@@ -324,6 +324,59 @@ class SessionStoreTests(unittest.TestCase):
         self.assertEqual([row.session_id for row in rows], ["ses_root", "ses_child"])
         self.assertEqual([row.depth for row in rows], [0, 1])
 
+    def test_form_created_emits_question_signal_once(self):
+        event = {
+            "type": "form.created",
+            "data": {"id": "form_1", "sessionID": "ses_1", "kind": "question"},
+        }
+        self.assertEqual(
+            self.store.apply_event("http://127.0.0.1:1", event),
+            {"question"},
+        )
+        self.assertEqual(
+            self.store.apply_event("http://127.0.0.1:1", event),
+            set(),
+        )
+
+    def test_form_replied_clears_question_without_keeping_answer(self):
+        created = {
+            "type": "form.created",
+            "data": {"id": "form_1", "sessionID": "ses_1", "kind": "question"},
+        }
+        replied = {
+            "type": "form.replied",
+            "data": {
+                "id": "form_1",
+                "sessionID": "ses_1",
+                "answer": "secret",
+                "form": {"content": "secret"},
+            },
+        }
+        self.store.apply_event("http://127.0.0.1:1", created)
+        self.assertEqual(self.store.apply_event("http://127.0.0.1:1", replied), set())
+        state = self.store.get("http://127.0.0.1:1", "ses_1")
+        self.assertEqual(state.pending_questions, set())
+        self.assertNotIn("secret", str(self.store.safe_snapshot()))
+
+    def test_form_cancelled_clears_question(self):
+        created = {
+            "type": "form.created",
+            "data": {"id": "form_1", "sessionID": "ses_1", "kind": "question"},
+        }
+        cancelled = {
+            "type": "form.cancelled",
+            "data": {"id": "form_1", "sessionID": "ses_1"},
+        }
+        self.store.apply_event("http://127.0.0.1:1", created)
+        self.assertEqual(
+            self.store.apply_event("http://127.0.0.1:1", cancelled),
+            set(),
+        )
+        self.assertEqual(
+            self.store.get("http://127.0.0.1:1", "ses_1").pending_questions,
+            set(),
+        )
+
 
 class SessionStateTests(unittest.TestCase):
     def test_question_status_has_priority_over_busy(self):
