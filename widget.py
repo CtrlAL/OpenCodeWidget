@@ -660,6 +660,10 @@ class SessionStore:
                         1
                         for registration in registrations
                         if registration.current_session_id == state.session_id
+                        and (
+                            not registration.server_url
+                            or registration.server_url == state.server_url
+                        )
                     ),
                 }
             )
@@ -682,6 +686,7 @@ class TuiRegistration:
     pid: int
     directory: str
     current_session_id: str | None = None
+    server_url: str = ""
 
 
 @dataclass(frozen=True)
@@ -729,7 +734,9 @@ def _rpc_error_kind(value: Any) -> str:
     return "unknown_error"
 
 
-def parse_tui_registrations(value: Any) -> list[TuiRegistration]:
+def parse_tui_registrations(
+    value: Any, server_url: str = ""
+) -> list[TuiRegistration]:
     raw_items = value.get("tuis") if isinstance(value, dict) else value
     if not isinstance(raw_items, list):
         return []
@@ -753,6 +760,7 @@ def parse_tui_registrations(value: Any) -> list[TuiRegistration]:
                 pid=pid,
                 directory=directory,
                 current_session_id=current if isinstance(current, str) and current else None,
+                server_url=server_url,
             )
         )
     return result
@@ -852,7 +860,7 @@ class OpenCodeClient:
 
     def list_tuis(self) -> list[TuiRegistration]:
         return parse_tui_registrations(
-            self.rpc("aurora-navigation", "listTuis", {})
+            self.rpc("aurora-navigation", "listTuis", {}), self.endpoint.url
         )
 
     def select_session(
@@ -1145,29 +1153,6 @@ def list_windows() -> list[WindowInfo]:
 
     user32.EnumWindows(callback, 0)
     return windows
-
-
-def resolve_terminal_window(directory: str, title: str = "") -> WindowInfo | None:
-    processes = list_processes()
-    tui = choose_tui_process(processes, directory)
-    windows = list_windows()
-
-    if tui:
-        terminal = choose_terminal_window(processes, windows, tui.pid)
-        if terminal:
-            return terminal
-
-    needles = [
-        value.lower()
-        for value in (Path(directory).name if directory else "", title)
-        if value and len(value) >= 3
-    ]
-    matching = [
-        window
-        for window in windows
-        if any(needle in window.title.lower() for needle in needles)
-    ]
-    return matching[0] if len(matching) == 1 else None
 
 
 def activate_window(hwnd: int) -> bool:
@@ -1738,6 +1723,10 @@ class SessionCard(QFrame):
             1
             for registration in self.app.tui_roots
             if registration.current_session_id == state.session_id
+            and (
+                not registration.server_url
+                or registration.server_url == state.server_url
+            )
         )
         if live_count > 1:
             secondary = f"{secondary} · {live_count} TUI"
@@ -1793,6 +1782,7 @@ class AuroraWindow(QWidget):
         self.workers: dict[str, EventWorker] = {}
         self.clients: dict[str, OpenCodeClient] = {}
         self.transient_message = ""
+        self._transient_token = ""
         self.muted = False
         self.drag = DragTracker()
         self.hover_key: tuple[str, str] | None = None
@@ -1900,11 +1890,19 @@ class AuroraWindow(QWidget):
 
     @staticmethod
     def _select_clicked_registration(
-        registrations: Iterable[TuiRegistration], target_session_id: str
+        registrations: Iterable[TuiRegistration],
+        target_session_id: str,
+        server_url: str | None = None,
     ) -> TuiRegistration | None:
         """Choose the clicked card's terminal deterministically, without guessing."""
 
-        candidates = list(registrations)
+        candidates = [
+            registration
+            for registration in registrations
+            if server_url is None
+            or not registration.server_url
+            or registration.server_url == server_url
+        ]
         if not candidates:
             return None
         not_showing_target = [
@@ -1931,6 +1929,7 @@ class AuroraWindow(QWidget):
                 if registration.current_session_id == registration_session_id
             ),
             target_session_id,
+            card.row.state.server_url,
         )
 
     def eventFilter(self, obj: QWidget, event: QEvent) -> bool:  # type: ignore[override]
@@ -2010,9 +2009,15 @@ class AuroraWindow(QWidget):
                             self._start_worker(endpoint)
                     self.connection_message = self.connection_sticky
                 elif kind == "tuis":
-                    self.tui_roots = list(payload)
+                    incoming = list(payload)
+                    self.tui_roots = [
+                        registration
+                        for registration in self.tui_roots
+                        if registration.server_url
+                        and registration.server_url != server_url
+                    ] + incoming
                     self.connection_sticky = (
-                        "" if payload else "Plugin not loaded in any TUI"
+                        "" if self.tui_roots else "Plugin not loaded in any TUI"
                     )
                     self.connection_message = self.connection_sticky
                 elif kind == "tuis_error":
@@ -2185,14 +2190,29 @@ class AuroraWindow(QWidget):
         tui_pid: int | None = None,
     ) -> None:
         if tui_id is None:
-            matches = [
-                registration
-                for registration in self.tui_roots
-                if registration.current_session_id == state.session_id
-            ]
-            match = matches[0] if len(matches) == 1 else None
+            match = self._select_clicked_registration(
+                (
+                    registration
+                    for registration in self.tui_roots
+                    if registration.current_session_id == state.session_id
+                ),
+                state.session_id,
+                state.server_url,
+            )
             tui_id = match.tui_instance_id if match else ""
             tui_pid = match.pid if match else None
+        elif tui_id and tui_pid is None:
+            match = self._select_clicked_registration(
+                (
+                    registration
+                    for registration in self.tui_roots
+                    if registration.tui_instance_id == tui_id
+                ),
+                state.session_id,
+                state.server_url,
+            )
+            if match:
+                tui_pid = match.pid
         root = self._root_session(state)
         snapshot = NavigationSnapshot(
             client=self.clients.get(state.server_url),
@@ -2222,7 +2242,7 @@ class AuroraWindow(QWidget):
         return root
 
     @staticmethod
-    def _focus_window(_snapshot: NavigationSnapshot, tui_pid: int | None) -> int:
+    def _focus_window(tui_pid: int | None) -> int:
         if tui_pid is None:
             return 0
         window = choose_terminal_window(list_processes(), list_windows(), tui_pid)
@@ -2231,12 +2251,23 @@ class AuroraWindow(QWidget):
     def _queue_navigation(
         self, snapshot: NavigationSnapshot, tui_pid: int | None, message: str
     ) -> None:
-        hwnd = self._focus_window(snapshot, tui_pid)
+        try:
+            hwnd = self._focus_window(tui_pid)
+        except Exception:
+            hwnd = 0
         self.events.put(
             ("navigation", snapshot.server_url, (snapshot, tui_pid, hwnd, message))
         )
 
     def _navigate_to_session(self, snapshot: NavigationSnapshot) -> None:
+        try:
+            self._perform_navigation(snapshot)
+        except Exception:
+            self._queue_navigation(
+                snapshot, snapshot.tui_pid, NAVIGATION_FAILURE_MESSAGE
+            )
+
+    def _perform_navigation(self, snapshot: NavigationSnapshot) -> None:
         client = snapshot.client
         if client is None:
             self._queue_navigation(
@@ -2298,12 +2329,14 @@ class AuroraWindow(QWidget):
         )
 
     def _show_transient(self, message: str) -> None:
+        token = uuid.uuid4().hex
+        self._transient_token = token
         self.transient_message = message
         self.status_label.setText(message)
-        QTimer.singleShot(2600, self._clear_transient_message)
+        QTimer.singleShot(2600, lambda: self._clear_transient_message(token))
 
-    def _clear_transient_message(self) -> None:
-        if not self.transient_message:
+    def _clear_transient_message(self, token: str) -> None:
+        if token != self._transient_token or not self.transient_message:
             return
         self.transient_message = ""
         self._render()

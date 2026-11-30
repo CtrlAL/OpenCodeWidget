@@ -265,6 +265,32 @@ class SessionCardTests(QtTestCase):
 
         window.close()
 
+    def test_card_click_uses_registration_of_its_own_server(self) -> None:
+        server = "http://127.0.0.1:28894"
+        other_server = "http://127.0.0.1:28895"
+        window = widget.AuroraWindow(autostart=False)
+        window.tui_roots = [
+            widget.TuiRegistration(
+                "tui_other", 9, r"F:\Projects\Alpha", "ses_shared", other_server
+            ),
+            widget.TuiRegistration(
+                "tui_own", 42, r"F:\Projects\Alpha", "ses_shared", server
+            ),
+        ]
+        state = widget.SessionState(
+            server_url=server,
+            session_id="ses_shared",
+            title="Shared",
+            directory=r"F:\Projects\Alpha",
+        )
+        card = widget.SessionCard(window, widget.DisplayRow(state, 0))
+
+        with mock.patch.object(window, "focus_session") as focus:
+            window.eventFilter(card.name_label, self.mouse_release())
+            focus.assert_called_once_with(state, tui_id="tui_own", tui_pid=42)
+
+        window.close()
+
     def test_child_row_click_targets_child_session(self) -> None:
         window = widget.AuroraWindow(autostart=False)
         window.tui_roots = [
@@ -312,6 +338,19 @@ class SessionCardTests(QtTestCase):
         self.assertNotIn("tui_a", detail)
         self.assertNotIn("tui_b", detail)
         self.assertNotIn("Alpha", detail)
+        self.assertEqual(card.height(), widget.CARD_HEIGHT)
+
+        window.tui_roots.append(
+            widget.TuiRegistration(
+                "tui_other",
+                9,
+                r"F:\Projects\Alpha",
+                "ses_root",
+                "http://127.0.0.1:28895",
+            )
+        )
+        card.update(row, time.time(), 0)
+        self.assertNotIn("3 TUI", card.detail_label.text())
         window.close()
 
     def test_update_children_reuses_widgets_when_signature_unchanged(self) -> None:
