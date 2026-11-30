@@ -90,6 +90,7 @@ NO_SERVICE_MESSAGE = "OpenCode service not found"
 ROUTING_EVENT_KINDS = frozenset(
     {"tuis", "tuis_error", "bootstrap", "event", "connection"}
 )
+QueueEvent = tuple[str, str, Any, str] | tuple[str, str, Any]
 STATUS_COLORS = {
     "busy": "#56d77a",
     "question": "#e7b955",
@@ -1238,16 +1239,21 @@ class TuiPollWorker(threading.Thread):
     def __init__(
         self,
         endpoint: ServiceEndpoint,
-        output: queue.Queue[tuple[str, str, Any]],
+        output: queue.Queue[QueueEvent],
         stop_event: threading.Event,
+        generation: str,
         interval: float = TUI_POLL_INTERVAL,
     ) -> None:
         super().__init__(daemon=True, name=f"OpenCodeTuis-{endpoint.url}")
         self.endpoint = endpoint
         self.output = output
         self.stop_event = stop_event
+        self.generation = generation
         self.interval = interval
         self._signature: tuple[tuple[str, int, str | None, str, str], ...] | None = None
+
+    def _emit(self, kind: str, payload: Any) -> None:
+        self.output.put((kind, self.endpoint.url, payload, self.generation))
 
     @staticmethod
     def _routing_signature(
@@ -1278,10 +1284,10 @@ class TuiPollWorker(threading.Thread):
             except Exception:
                 # Keep the last known registrations; the next success re-bootstrap.
                 self._signature = None
-                self.output.put(("tuis_error", self.endpoint.url, None))
+                self._emit("tuis_error", None)
             else:
                 signature = self._routing_signature(tuis)
-                self.output.put(("tuis", self.endpoint.url, tuis))
+                self._emit("tuis", tuis)
                 changed = self._signature is None or signature != self._signature
                 self._signature = signature
                 if changed:
@@ -1290,7 +1296,7 @@ class TuiPollWorker(threading.Thread):
                             tui.current_session_id for tui in tuis if tui.current_session_id
                         ]
                     )
-                    self.output.put(("bootstrap", self.endpoint.url, snapshot))
+                    self._emit("bootstrap", snapshot)
             self.stop_event.wait(self.interval)
 
 
@@ -1298,13 +1304,18 @@ class EventWorker(threading.Thread):
     def __init__(
         self,
         endpoint: ServiceEndpoint,
-        output: queue.Queue[tuple[str, str, Any]],
+        output: queue.Queue[QueueEvent],
         stop_event: threading.Event,
+        generation: str,
     ) -> None:
         super().__init__(daemon=True, name=f"OpenCodeEvents-{endpoint.url}")
         self.endpoint = endpoint
         self.output = output
         self.stop_event = stop_event
+        self.generation = generation
+
+    def _emit(self, kind: str, payload: Any) -> None:
+        self.output.put((kind, self.endpoint.url, payload, self.generation))
 
     def run(self) -> None:
         client = OpenCodeClient(self.endpoint)
@@ -1312,7 +1323,7 @@ class EventWorker(threading.Thread):
         while not self.stop_event.is_set():
             try:
                 snapshot = client.bootstrap()
-                self.output.put(("bootstrap", self.endpoint.url, snapshot))
+                self._emit("bootstrap", snapshot)
                 with client.request("/api/event", timeout=65) as response:
                     delay = 1
                     while not self.stop_event.is_set():
@@ -1338,22 +1349,16 @@ class EventWorker(threading.Thread):
                                                 }
                                             )
                                             if metadata:
-                                                self.output.put(
-                                                    (
-                                                        "event",
-                                                        self.endpoint.url,
-                                                        metadata,
-                                                    )
-                                                )
+                                                self._emit("event", metadata)
                                     except (
                                         OSError,
                                         ValueError,
                                         urllib.error.URLError,
                                     ):
                                         pass
-                            self.output.put(("event", self.endpoint.url, reduced))
+                            self._emit("event", reduced)
             except Exception as error:  # network thread must survive reconnects
-                self.output.put(("connection", self.endpoint.url, type(error).__name__))
+                self._emit("connection", type(error).__name__)
                 self.stop_event.wait(delay)
                 delay = min(delay * 2, 10)
 
@@ -1877,10 +1882,11 @@ class AuroraWindow(QWidget):
 
         self.store = SessionStore()
         self.tui_roots: list[TuiRegistration] = []
-        self.events: queue.Queue[tuple[str, str, Any]] = queue.Queue()
+        self.events: queue.Queue[QueueEvent] = queue.Queue()
         self.stop_event = threading.Event()
         self.active_service_urls: set[str] = set()
         self.worker_stop_events: dict[str, threading.Event] = {}
+        self.worker_generations: dict[str, str] = {}
         self.workers: dict[str, EventWorker] = {}
         self.poll_workers: dict[str, TuiPollWorker] = {}
         self.clients: dict[str, OpenCodeClient] = {}
@@ -2107,10 +2113,12 @@ class AuroraWindow(QWidget):
         if endpoint.url in self.workers:
             return
         stop_event = threading.Event()
+        generation = uuid.uuid4().hex
         self.worker_stop_events[endpoint.url] = stop_event
+        self.worker_generations[endpoint.url] = generation
         self.clients[endpoint.url] = OpenCodeClient(endpoint)
-        worker = EventWorker(endpoint, self.events, stop_event)
-        poll_worker = TuiPollWorker(endpoint, self.events, stop_event)
+        worker = EventWorker(endpoint, self.events, stop_event, generation)
+        poll_worker = TuiPollWorker(endpoint, self.events, stop_event, generation)
         self.workers[endpoint.url] = worker
         self.poll_workers[endpoint.url] = poll_worker
         worker.start()
@@ -2124,6 +2132,7 @@ class AuroraWindow(QWidget):
         self.workers.pop(server_url, None)
         self.poll_workers.pop(server_url, None)
         self.clients.pop(server_url, None)
+        self.worker_generations.pop(server_url, None)
         self.connection_sticky.pop(server_url, None)
 
     def _refresh_connection_message(self) -> None:
@@ -2144,12 +2153,20 @@ class AuroraWindow(QWidget):
     def _drain_events(self) -> None:
         try:
             while True:
-                kind, server_url, payload = self.events.get_nowait()
-                if (
-                    kind in ROUTING_EVENT_KINDS
-                    and server_url not in self.active_service_urls
-                ):
-                    continue
+                message = self.events.get_nowait()
+                if len(message) == 4:
+                    kind, server_url, payload, generation = message
+                else:
+                    kind, server_url, payload = message
+                    generation = None
+                if kind in ROUTING_EVENT_KINDS:
+                    if server_url not in self.active_service_urls:
+                        continue
+                    if (
+                        generation is not None
+                        and generation != self.worker_generations.get(server_url)
+                    ):
+                        continue
                 if kind == "services":
                     endpoints = list(payload)
                     live_urls = {endpoint.url for endpoint in endpoints}

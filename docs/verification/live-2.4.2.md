@@ -168,21 +168,23 @@ No new live manual check was performed for this task. The live exact-navigation
 evidence above is retained as historical evidence; everything below is static
 or headless automation in this worktree.
 
-- Python suite with headless Qt: 160 tests, all passing
+- Python suite with headless Qt: 163 tests, all passing
   (`$env:QT_QPA_PLATFORM="offscreen"; python -m unittest discover -s tests -p "test_*.py" -v`).
   The earlier six targeted RED/GREEN groups covered periodic polling, per-server
   sticky status, server-scoped dropdown/card promotion, question timing/detail,
-  status priority, and neutral navigation failure. This follow-up added targeted
+  status priority, and neutral navigation failure. The next follow-up added
   RED/GREEN checks for the authoritative status order, stale endpoint cleanup,
-  per-server `connection` sticky state, and the polling-interval range guard;
-  the final group only updated documentation and counts.
+  per-server `connection` sticky state, and the polling-interval range guard.
+  This task adds one RED/GREEN generation-race group; the final documentation
+  group only updates wording and counts.
 - Plugin suite: `npm test --prefix plugin` — 23 tests, all passing.
 - `python -m py_compile widget.py` and `git diff --check` — clean.
 - Periodic routing: `TuiPollWorker` owns `listTuis()` with its own
   `OpenCodeClient`, `TUI_POLL_INTERVAL = 5.0`, and `stop_event.wait(interval)`;
   `EventWorker` only calls `bootstrap()` once and reads SSE. `_start_worker`
-  starts one of each per endpoint with an endpoint-owned `threading.Event`,
-  and `close()` stops the global discovery event plus every endpoint event.
+  starts one of each per endpoint with an endpoint-owned `threading.Event` and
+  a shared opaque generation ID, and `close()` stops the global discovery
+  event plus every endpoint event.
   The routing signature includes TUI instance ID, PID, current
   session ID, directory, and server URL; bootstrap is emitted on first success,
   on change, and after error recovery. Covered by `TuiPollWorkerTests`,
@@ -200,6 +202,23 @@ or headless automation in this worktree.
   `test_navigation_from_retired_server_still_reports_neutral_result`,
   `test_reappearing_service_recreates_workers_with_fresh_stop_event`, and
   `test_close_stops_global_and_all_per_endpoint_events`.
+- Worker protocol: `EventWorker` and `TuiPollWorker` emit `(kind, server_url,
+  payload, generation)` for `tuis`, `tuis_error`, `bootstrap`, `event`, and
+  `connection`; both workers on one endpoint share the same generation ID.
+  Services, navigation, and UI-local injections keep the three-field form.
+  `_drain_events` accepts both forms: a four-field routing/network event is
+  handled only when the URL is active and its generation equals
+  `worker_generations[server_url]`; a generation-less injection is accepted
+  only while the URL is active, so production stale suppression relies on the
+  generation ID. Retirement removes it, and re-adding the same URL creates a
+  distinct generation ID, so a late event from an old worker is ignored even
+  after the URL becomes active again. `navigation`
+  stays three-field and is handled independently of worker generation. Covered
+  by `TuiPollWorkerTests`, `test_event_worker_bootstraps_once_and_only_reads_sse`,
+  `test_start_worker_starts_one_event_and_one_poll_worker_per_endpoint`,
+  `test_old_generation_events_are_rejected_after_same_url_reappears`,
+  `test_generationless_injection_is_accepted_while_url_is_active`, and
+  `test_navigation_queue_stays_three_fields_with_generation_tracking`.
 - Sticky connection status is kept per server: a failure on one server no
   longer clears another server's success, an empty TUI list reports
   `Plugin not loaded in any TUI` only for that server, `connection` events set
