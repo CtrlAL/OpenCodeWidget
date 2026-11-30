@@ -81,6 +81,7 @@ RING_SIZE = 28
 CARD_HEIGHT = 52
 STATUS_COLORS = {
     "busy": "#56d77a",
+    "question": "#e7b955",
     "permission": "#e7b955",
     "retry": "#e7b955",
     "idle": "#7189ad",
@@ -104,6 +105,9 @@ ALLOWED_EVENTS = {
     "session.tool.input.started",
     "session.tool.success",
     "session.tool.failed",
+    "form.created",
+    "form.replied",
+    "form.cancelled",
 }
 
 
@@ -142,15 +146,27 @@ def reduce_event(event: dict[str, Any]) -> dict[str, Any] | None:
         "session.updated": {"id", "sessionID", "title", "parentID", "location"},
         "session.error": {"sessionID"},
         "permission.asked": {"id", "requestID", "sessionID"},
-        "permission.replied": {"id", "requestID", "sessionID", "reply"},
+        "permission.replied": {"id", "requestID", "sessionID"},
         "session.tool.input.started": {"sessionID", "id", "name"},
         "session.tool.success": {"sessionID", "id"},
         "session.tool.failed": {"sessionID", "id"},
+        "form.created": {"id", "sessionID", "kind"},
+        "form.replied": {"id", "sessionID"},
+        "form.cancelled": {"id", "sessionID"},
     }
+    if event_type == "form.created" and isinstance(data.get("form"), dict):
+        form = data["form"]
+        metadata = form.get("metadata") if isinstance(form.get("metadata"), dict) else {}
+        data = {
+            "id": form.get("id"),
+            "sessionID": form.get("sessionID"),
+        }
+        if metadata.get("kind") == "question":
+            data["kind"] = "question"
     reduced = {
         key: value
         for key, value in data.items()
-        if key in allowed_fields[event_type]
+        if key in allowed_fields[event_type] and value is not None
     }
     return {"type": event_type, "data": reduced}
 
@@ -178,12 +194,14 @@ def indicator_visual(status: str) -> IndicatorVisual:
     # color alone, and never uses emoji.
     symbols = {
         "idle": "✓",
+        "question": "?",
         "permission": "!",
         "retry": "!",
         "error": "×",
     }
     icons = {
         "idle": "check",
+        "question": "question-mark",
         "permission": "triangle-alert",
         "retry": "triangle-alert",
         "error": "x",
@@ -292,10 +310,13 @@ class SessionState:
     last_active: float = 0.0
     highlight_until: float = 0.0
     pending_permissions: set[str] = field(default_factory=set)
+    pending_questions: set[str] = field(default_factory=set)
     tools: dict[str, tuple[str, float]] = field(default_factory=dict)
 
     @property
     def status(self) -> str:
+        if self.pending_questions:
+            return "question"
         if self.error:
             return "error"
         if self.pending_permissions:

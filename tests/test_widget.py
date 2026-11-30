@@ -70,6 +70,43 @@ class ProtocolTests(unittest.TestCase):
         )
         self.assertNotIn("metadata", reduced_permission["data"])
 
+    def test_reduce_event_keeps_only_question_form_metadata(self):
+        reduced = widget.reduce_event(
+            {
+                "type": "form.created",
+                "data": {
+                    "form": {
+                        "id": "form_1",
+                        "sessionID": "ses_1",
+                        "metadata": {"kind": "question"},
+                        "prompt": "must never be kept",
+                    }
+                },
+            }
+        )
+        self.assertEqual(
+            reduced,
+            {
+                "type": "form.created",
+                "data": {"id": "form_1", "sessionID": "ses_1", "kind": "question"},
+            },
+        )
+
+    def test_reduce_event_drops_permission_reply_payload(self):
+        reduced = widget.reduce_event(
+            {
+                "type": "permission.replied",
+                "data": {"id": "per_1", "sessionID": "ses_1", "reply": "secret"},
+            }
+        )
+        self.assertEqual(
+            reduced,
+            {
+                "type": "permission.replied",
+                "data": {"id": "per_1", "sessionID": "ses_1"},
+            },
+        )
+
 
 class PresentationTests(unittest.TestCase):
     def test_format_duration_clamps_negative_values(self):
@@ -91,6 +128,11 @@ class PresentationTests(unittest.TestCase):
         self.assertEqual(widget.indicator_visual("permission").symbol, "!")
         self.assertEqual(widget.indicator_visual("retry").symbol, "!")
         self.assertEqual(widget.indicator_visual("error").symbol, "×")
+
+    def test_question_indicator_uses_question_icon(self):
+        visual = widget.indicator_visual("question")
+        self.assertEqual(visual.icon, "question-mark")
+        self.assertFalse(visual.animated)
 
     def test_reconcile_keys_reports_reuse_additions_and_removals(self):
         result = widget.reconcile_keys(["a", "b"], ["b", "c"])
@@ -232,6 +274,17 @@ class SessionStoreTests(unittest.TestCase):
         rows = self.store.visible_rows(now=time.time())
         self.assertEqual([row.session_id for row in rows], ["ses_root", "ses_child"])
         self.assertEqual([row.depth for row in rows], [0, 1])
+
+
+class SessionStateTests(unittest.TestCase):
+    def test_question_status_has_priority_over_busy(self):
+        state = widget.SessionState(
+            server_url="http://127.0.0.1:28894",
+            session_id="ses_1",
+            active=True,
+            pending_questions={"form_1"},
+        )
+        self.assertEqual(state.status, "question")
 
 
 class ProcessSelectionTests(unittest.TestCase):
