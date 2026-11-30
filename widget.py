@@ -761,6 +761,8 @@ class NavigationSnapshot:
     request_id: str
     tui_instance_id: str
     tui_pid: int | None = None
+    # Private worker timing marker; never surfaced in snapshots or docs.
+    route_acked_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -2169,6 +2171,16 @@ class AuroraWindow(QWidget):
 
     def eventFilter(self, obj: QWidget, event: QEvent) -> bool:  # type: ignore[override]
         kind = event.type()
+        pressed_on_release: CardTarget | None = None
+        if kind == QEvent.MouseButtonRelease:
+            pressed_on_release = self._pressed_card_target
+            self._pressed_card_target = None
+        elif kind == QEvent.Leave or (
+            kind == QEvent.MouseMove
+            and hasattr(event, "buttons")
+            and not event.buttons()
+        ):
+            self._pressed_card_target = None
         if obj in self.button_targets:
             if kind == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton:
                 self.button_targets[obj]()
@@ -2190,7 +2202,6 @@ class AuroraWindow(QWidget):
         if card is None:
             # Only header/logo/title targets own the shared drag tracker.
             if kind == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
-                self._pressed_card_target = None
                 x, y = _global_position(event)
                 self.drag.press(x, y, self.x(), self.y())
                 return True
@@ -2201,7 +2212,6 @@ class AuroraWindow(QWidget):
                     self.move(left, top)
                 return True
             if kind == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton:
-                self._pressed_card_target = None
                 return True
             return super().eventFilter(obj, event)
 
@@ -2213,9 +2223,7 @@ class AuroraWindow(QWidget):
         if kind == QEvent.MouseMove and event.buttons() & Qt.LeftButton:
             return True
         if kind == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton:
-            pressed = self._pressed_card_target
-            self._pressed_card_target = None
-            if pressed is card:
+            if pressed_on_release is card:
                 selected = self._clicked_tui(card)
                 self.focus_session(
                     card.row.state,
@@ -2562,6 +2570,9 @@ class AuroraWindow(QWidget):
         )
         reconciliation = reconcile_keys(self.card_order, requested)
         for key in reconciliation.removed:
+            self.expanded_keys.discard(key)
+            if self.hover_key == key:
+                self.hover_key = None
             card = self.cards.pop(key, None)
             if card is not None:
                 card.destroy()
@@ -2793,6 +2804,7 @@ class AuroraWindow(QWidget):
             return
 
         registration, window = route
+        acked_at: float | None = None
         if registration.current_session_id != snapshot.session_id:
             try:
                 client.select_session(
@@ -2808,10 +2820,15 @@ class AuroraWindow(QWidget):
                     hwnd=0,
                 )
                 return
+            acked_at = time.monotonic()
+        else:
+            # The registration already shows the exact target route.
+            acked_at = time.monotonic()
         routed = dataclasses.replace(
             snapshot,
             tui_instance_id=registration.tui_instance_id,
             tui_pid=registration.pid,
+            route_acked_at=acked_at,
         )
         self._queue_navigation(routed, registration.pid, "", hwnd=window.hwnd)
 
@@ -2835,12 +2852,19 @@ class AuroraWindow(QWidget):
             self._update_routed_registration(snapshot, tui_pid)
             ack_pid = tui_pid if tui_pid is not None else snapshot.tui_pid
             if ack_pid is not None and snapshot.tui_instance_id:
+                # Manually injected snapshots without a worker marker fall back
+                # to drain time; production snapshots carry the RPC ACK time.
+                acked_at = (
+                    snapshot.route_acked_at
+                    if snapshot.route_acked_at is not None
+                    else time.monotonic()
+                )
                 self._route_ack_overrides[
                     (snapshot.server_url, snapshot.tui_instance_id)
                 ] = RouteAckOverride(
                     current_session_id=snapshot.session_id,
                     pid=ack_pid,
-                    acked_at=time.monotonic(),
+                    acked_at=acked_at,
                 )
         success = route_ok and activated
         self._show_transient(

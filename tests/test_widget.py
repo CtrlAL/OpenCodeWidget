@@ -1169,6 +1169,39 @@ class NavigationThreadingTests(unittest.TestCase):
         self.assertEqual(len(args), 1)
         return args[0]
 
+    def _queue_worker_ack(
+        self, *, tui_id: str, pid: int, acked_at: float
+    ) -> tuple[str, str, Any]:
+        """Run a real navigation worker whose RPC ACK happens at ``acked_at``."""
+
+        snapshot = self._captured_snapshot(tui_id=tui_id, tui_pid=pid)
+        client = mock.Mock()
+        client.list_tuis.return_value = [
+            widget.TuiRegistration(
+                tui_id, pid, r"F:\Projects\Alpha", "ses_other", self.server
+            )
+        ]
+        snapshot = dataclasses.replace(snapshot, client=client)
+        processes = [
+            widget.ProcessInfo(pid, 30, "opencode.exe", ""),
+            widget.ProcessInfo(30, 1, "WindowsTerminal.exe", ""),
+        ]
+        windows = [widget.WindowInfo(99, 30, "Alpha - Windows Terminal")]
+        with (
+            mock.patch.object(widget, "list_processes", return_value=processes),
+            mock.patch.object(widget, "list_windows", return_value=windows),
+            mock.patch.object(widget.time, "monotonic", return_value=acked_at),
+        ):
+            self.window._navigate_to_session(snapshot)
+        client.select_session.assert_called_once_with(
+            tui_id, "ses_child", snapshot.request_id
+        )
+        event = self.window.events.get_nowait()
+        self.assertEqual(event[0], "navigation")
+        self.assertEqual(event[1], self.server)
+        self.assertEqual(event[2][3], "")
+        return event
+
     @contextlib.contextmanager
     def _forbid_process_creation(self):
         forbidden = mock.Mock(
@@ -1866,10 +1899,14 @@ class NavigationThreadingTests(unittest.TestCase):
         )
         choose.assert_called_once()
         self.assertEqual(choose.call_args.args[2], 4242)
+        kind, server_url, payload = self.window.events.get_nowait()
+        routed, tui_pid, hwnd, message = payload
         self.assertEqual(
-            self.window.events.get_nowait(),
-            ("navigation", self.server, (snapshot, 4242, 99, "")),
+            (kind, server_url, tui_pid, hwnd, message),
+            ("navigation", self.server, 4242, 99, ""),
         )
+        self.assertEqual(dataclasses.replace(routed, route_acked_at=None), snapshot)
+        self.assertIsInstance(routed.route_acked_at, float)
 
     def test_worker_skips_select_session_when_selected_tui_already_shows_target(self) -> None:
         snapshot = self._captured_snapshot(tui_id="tui_a", tui_pid=4242)
@@ -1895,14 +1932,17 @@ class NavigationThreadingTests(unittest.TestCase):
         client.select_session.assert_not_called()
         choose.assert_called_once()
         self.assertEqual(choose.call_args.args[2], 5151)
+        kind, server_url, payload = self.window.events.get_nowait()
+        routed, tui_pid, hwnd, message = payload
         self.assertEqual(
-            self.window.events.get_nowait(),
-            (
-                "navigation",
-                self.server,
-                (dataclasses.replace(snapshot, tui_pid=5151), 5151, 99, ""),
-            ),
+            (kind, server_url, tui_pid, hwnd, message),
+            ("navigation", self.server, 5151, 99, ""),
         )
+        self.assertEqual(
+            dataclasses.replace(routed, route_acked_at=None),
+            dataclasses.replace(snapshot, tui_pid=5151),
+        )
+        self.assertIsInstance(routed.route_acked_at, float)
 
     def test_worker_falls_back_with_last_known_pid_when_selected_tui_disappeared(self) -> None:
         snapshot = self._captured_snapshot(tui_id="tui_a", tui_pid=4242)
@@ -2415,6 +2455,59 @@ class NavigationThreadingTests(unittest.TestCase):
         self.assertFalse(
             any(item.tui_instance_id == "tui_a" for item in self.window.tui_roots)
         )
+
+    def test_worker_ack_time_controls_poll_authority_at_ui_drain(self) -> None:
+        self.window.tui_roots = [
+            widget.TuiRegistration("tui_a", 4242, "C:/p", "ses_other", self.server)
+        ]
+        navigation = self._queue_worker_ack(
+            tui_id="tui_a", pid=4242, acked_at=10.0
+        )
+        self.window.events.put(navigation)
+        self.window.events.put(
+            (
+                "tuis",
+                self.server,
+                widget.TuiPollObservation(
+                    (
+                        widget.TuiRegistration(
+                            "tui_a", 4243, "C:/p", "ses_new", self.server
+                        ),
+                    ),
+                    11.0,
+                ),
+            )
+        )
+        with (
+            mock.patch.object(widget.time, "monotonic", return_value=20.0),
+            mock.patch.object(widget, "activate_window", return_value=True),
+            mock.patch.object(self.window, "_show_transient"),
+            mock.patch.object(self.window, "_render"),
+        ):
+            self.window._drain_events()
+        routed = next(
+            item for item in self.window.tui_roots if item.tui_instance_id == "tui_a"
+        )
+        self.assertEqual((routed.current_session_id, routed.pid), ("ses_new", 4243))
+
+        navigation = self._queue_worker_ack(
+            tui_id="tui_a", pid=4243, acked_at=12.0
+        )
+        self.window.events.put(navigation)
+        self.window.events.put(
+            ("tuis", self.server, widget.TuiPollObservation((), 9.0))
+        )
+        with (
+            mock.patch.object(widget.time, "monotonic", return_value=20.0),
+            mock.patch.object(widget, "activate_window", return_value=True),
+            mock.patch.object(self.window, "_show_transient"),
+            mock.patch.object(self.window, "_render"),
+        ):
+            self.window._drain_events()
+        routed = next(
+            item for item in self.window.tui_roots if item.tui_instance_id == "tui_a"
+        )
+        self.assertEqual((routed.current_session_id, routed.pid), ("ses_child", 4243))
 
     def test_route_ack_overrides_are_scoped_and_cleared_on_retirement(self) -> None:
         self.window.active_service_urls = {self.server, self.other_server}

@@ -114,6 +114,28 @@ class QtTestCase(unittest.TestCase):
             Qt.NoModifier,
         )
 
+    @staticmethod
+    def mouse_move_without_buttons(x: int, y: int) -> QMouseEvent:
+        return QMouseEvent(
+            QEvent.MouseMove,
+            QPointF(x, y),
+            QPointF(x, y),
+            Qt.NoButton,
+            Qt.NoButton,
+            Qt.NoModifier,
+        )
+
+    @staticmethod
+    def mouse_release_button(button: Qt.MouseButton) -> QMouseEvent:
+        return QMouseEvent(
+            QEvent.MouseButtonRelease,
+            QPointF(1, 1),
+            QPointF(1, 1),
+            button,
+            Qt.NoButton,
+            Qt.NoModifier,
+        )
+
 
 class SvgAssetTests(QtTestCase):
     def test_every_expected_icon_is_valid_current_color_24px_svg(self) -> None:
@@ -604,6 +626,61 @@ class CardClickStabilityTests(QtTestCase):
         focus.assert_called_once()
         window.close()
 
+    def test_right_release_cancels_pending_card_press(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        card = widget.SessionCard(window, self.make_row("ses_root"))
+
+        with mock.patch.object(window, "focus_session") as focus:
+            window.eventFilter(card.name_label, self.mouse_press(1, 1))
+            window.eventFilter(
+                card.name_label, self.mouse_release_button(Qt.RightButton)
+            )
+            window.eventFilter(card.name_label, self.mouse_release())
+
+        focus.assert_not_called()
+        window.close()
+
+    def test_chevron_release_cancels_pending_card_press(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        row = self.make_row("ses_root")
+        card = widget.SessionCard(window, row)
+        child = self.make_row("ses_child", depth=1)
+        child.state.parent_id = "ses_root"
+        window.expanded_keys.add(card.key)
+        card.update_children([child])
+
+        with mock.patch.object(window, "focus_session") as focus:
+            window.eventFilter(card.name_label, self.mouse_press(1, 1))
+            window.eventFilter(card.chevron, self.mouse_release())
+            window.eventFilter(card.name_label, self.mouse_release())
+
+        focus.assert_not_called()
+        window.close()
+
+    def test_leave_cancels_pending_card_press(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        card = widget.SessionCard(window, self.make_row("ses_root"))
+
+        with mock.patch.object(window, "focus_session") as focus:
+            window.eventFilter(card.name_label, self.mouse_press(1, 1))
+            window.eventFilter(card.name_label, QEvent(QEvent.Leave))
+            window.eventFilter(card.name_label, self.mouse_release())
+
+        focus.assert_not_called()
+        window.close()
+
+    def test_buttonless_move_cancels_pending_card_press(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        card = widget.SessionCard(window, self.make_row("ses_root"))
+
+        with mock.patch.object(window, "focus_session") as focus:
+            window.eventFilter(card.name_label, self.mouse_press(1, 1))
+            window.eventFilter(card.name_label, self.mouse_move_without_buttons(2, 2))
+            window.eventFilter(card.name_label, self.mouse_release())
+
+        focus.assert_not_called()
+        window.close()
+
     def test_card_click_does_not_consult_a_stale_drag_flag(self) -> None:
         window = widget.AuroraWindow(autostart=False)
         card = widget.SessionCard(window, self.make_row("ses_root"))
@@ -765,23 +842,36 @@ class ChevronDropdownTests(QtTestCase):
 
     def test_chevron_button_exists_only_when_rows_available(self) -> None:
         window = widget.AuroraWindow(autostart=False)
-        card = widget.SessionCard(window, self.make_row("ses_root"))
-        card.update_children([])
+        self.bootstrap(window, active=False)
+        window.tui_roots = [
+            widget.TuiRegistration("t1", 10, "C:/p", "ses_root", self.server)
+        ]
+        key = (self.server, "ses_root")
+
+        window.sync_rows(window.store.visible_rows(window.tui_roots))
+        card = window.cards[key]
         self.assertNotIn(card.chevron, window.button_targets)
         self.assertTrue(card.chevron.isHidden())
 
-        row = self.bootstrap(window)
-        card.update_children(window.dropdown_rows(row.state), authoritative=True)
+        window.store.get(self.server, "ses_child").active = True
+        window.sync_rows(window.store.visible_rows(window.tui_roots))
+        card = window.cards[key]
         self.assertIn(card.chevron, window.button_targets)
         self.assertFalse(card.chevron.isHidden())
 
-        window.expanded_keys.add(card.key)
-        card._had_child_rows = True
-        card.update_children([], authoritative=True)
-        self.assertNotIn(card.key, window.expanded_keys)
+        window.eventFilter(card.chevron, self.mouse_press(1, 1))
+        window.eventFilter(card.chevron, self.mouse_release())
+        self.assertIn(key, window.expanded_keys)
+        self.assertFalse(card.chevron.isHidden())
+        self.assertEqual(card.chevron_icon.name, "chevron-up")
+
+        window.store.get(self.server, "ses_child").active = False
+        window.sync_rows(window.store.visible_rows(window.tui_roots))
+        self.assertNotIn(key, window.expanded_keys)
         self.assertNotIn(card.chevron, window.button_targets)
         self.assertTrue(card.chevron.isHidden())
         self.assertEqual(card.chevron_icon.name, "chevron-down")
+        self.assertEqual(card.child_widgets, [])
         window.close()
 
     def test_every_child_widget_is_clickable_and_cleanup_is_complete(self) -> None:
@@ -850,6 +940,46 @@ class ChevronDropdownTests(QtTestCase):
         self.assertNotIn(parent.key, window.expanded_keys)
         self.assertTrue(parent.chevron.isHidden())
         self.assertNotIn(parent.chevron, window.button_targets)
+        window.close()
+
+    def test_recreated_card_does_not_inherit_stale_expanded_or_hover_state(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        self.bootstrap(window)
+        root = widget.TuiRegistration("t1", 10, "C:/p", "ses_root", self.server)
+        window.tui_roots = [root]
+        key = (self.server, "ses_root")
+
+        window.sync_rows(window.store.visible_rows(window.tui_roots))
+        card = window.cards[key]
+        window.eventFilter(card.name_label, QEvent(QEvent.HoverEnter))
+        self.assertEqual(window.hover_key, key)
+        window.eventFilter(card.chevron, self.mouse_press(1, 1))
+        window.eventFilter(card.chevron, self.mouse_release())
+        self.assertEqual(len(card.child_widgets), 1)
+
+        window.tui_roots = []
+        window.sync_rows(window.store.visible_rows(window.tui_roots))
+        self.assertNotIn(key, window.cards)
+
+        window.tui_roots = [root]
+        window.sync_rows(window.store.visible_rows(window.tui_roots))
+        recreated = window.cards[key]
+        self.assertNotIn(key, window.expanded_keys)
+        self.assertIsNone(window.hover_key)
+        self.assertEqual(recreated.child_widgets, [])
+        self.assertEqual(recreated.chevron_icon.name, "chevron-down")
+        self.assertEqual(
+            [
+                target.key
+                for target in window.drag_targets.values()
+                if isinstance(target, widget.SessionChildCard)
+            ],
+            [],
+        )
+
+        window.eventFilter(recreated.chevron, self.mouse_press(1, 1))
+        window.eventFilter(recreated.chevron, self.mouse_release())
+        self.assertEqual(len(recreated.child_widgets), 1)
         window.close()
 
 
