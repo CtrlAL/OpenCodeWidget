@@ -1495,6 +1495,11 @@ class StatusRing(QWidget):
 
 _UNSET = object()
 
+SOUND_FOR_SIGNAL: dict[str, str] = {
+    "question": "question",
+    "completed": "completed",
+}
+
 
 class SoundPlayer:
     """Play short notification tones with per-session debouncing.
@@ -1527,6 +1532,9 @@ class SoundPlayer:
     def play(self, kind: str, session_id: str, now: float | None = None) -> bool:
         if self.winsound is None or kind not in self.paths:
             return False
+        path = self.paths[kind]
+        if not Path(path).is_file():
+            return False
         if self.muted() or self.focused():
             return False
         current = time.time() if now is None else now
@@ -1535,7 +1543,7 @@ class SoundPlayer:
             return False
         try:
             self.winsound.PlaySound(
-                self.paths[kind],
+                path,
                 self.winsound.SND_FILENAME | self.winsound.SND_ASYNC,
             )
         except (RuntimeError, OSError):
@@ -2042,18 +2050,24 @@ class AuroraWindow(QWidget):
                     signals = self.store.apply_event(server_url, payload)
                     if signals:
                         data = payload.get("data") or {}
-                        session_id = str(
-                            data.get("sessionID") or data.get("id") or ""
-                        )
-                        if session_id in {
-                            row.session_id
-                            for row in self.store.visible_rows(self.tui_roots)
-                        }:
-                            for signal in signals:
-                                sound_kind = (
-                                    "question" if signal == "question" else "completed"
-                                )
-                                self.sounds.play(sound_kind, session_id)
+                        session_id = data.get("sessionID")
+                        if session_id is not None:
+                            session_key = str(session_id)
+                            tui_roots = [
+                                registration
+                                for registration in self.tui_roots
+                                if registration.server_url == server_url
+                                or not registration.server_url
+                            ]
+                            if tui_roots and any(
+                                row.state.server_url == server_url
+                                and row.session_id == session_key
+                                for row in self.store.visible_rows(tui_roots)
+                            ):
+                                for signal in signals:
+                                    sound_kind = SOUND_FOR_SIGNAL.get(signal)
+                                    if sound_kind:
+                                        self.sounds.play(sound_kind, session_key)
                 elif kind == "navigation":
                     snapshot, tui_pid, hwnd, message = payload
                     self._apply_navigation(snapshot, tui_pid, hwnd, message)

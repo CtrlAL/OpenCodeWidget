@@ -4,6 +4,7 @@ import dataclasses
 import io
 import json
 import os
+from pathlib import Path
 import time
 import unittest
 import uuid
@@ -13,6 +14,12 @@ from unittest import mock
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import widget  # noqa: E402
+
+
+def _sound_path(kind: str) -> str:
+    return str(
+        Path(widget.__file__).resolve().parent / "assets" / "sounds" / f"{kind}.wav"
+    )
 
 
 class ProtocolTests(unittest.TestCase):
@@ -1271,7 +1278,9 @@ class SoundWiringTests(unittest.TestCase):
             )
         ]
 
-    def _question_event(self, form_id: str = "form_1") -> tuple[str, str, dict[str, Any]]:
+    def _question_event(
+        self, session_id: str = "ses_1", form_id: str = "form_1"
+    ) -> tuple[str, str, dict[str, Any]]:
         return (
             "event",
             self.server,
@@ -1279,11 +1288,17 @@ class SoundWiringTests(unittest.TestCase):
                 "type": "form.created",
                 "data": {
                     "id": form_id,
-                    "sessionID": "ses_1",
+                    "sessionID": session_id,
                     "kind": "question",
                 },
             },
         )
+
+    def _wav_path(self, kind: str) -> str:
+        return _sound_path(kind)
+
+    def _play_flags(self) -> int:
+        return self.winsound.SND_FILENAME | self.winsound.SND_ASYNC
 
     def test_question_event_plays_once_for_visible_session(self) -> None:
         app = self.make_app()
@@ -1297,12 +1312,13 @@ class SoundWiringTests(unittest.TestCase):
                 app._drain_events()
 
         play.assert_called_once_with("question", "ses_1")
-        self.winsound.PlaySound.assert_called_once()
+        self.winsound.PlaySound.assert_called_once_with(
+            self._wav_path("question"), self._play_flags()
+        )
 
     def test_busy_to_idle_plays_completed_for_visible_session(self) -> None:
         app = self.make_app()
         app.tui_roots = self._root()
-        app.sounds = mock.Mock()
 
         app.events.put(
             (
@@ -1324,19 +1340,49 @@ class SoundWiringTests(unittest.TestCase):
                 },
             )
         )
+        with mock.patch.object(app.sounds, "play", wraps=app.sounds.play) as play:
+            with mock.patch.object(app, "_render"):
+                app._drain_events()
+
+        play.assert_called_once_with("completed", "ses_1")
+        self.winsound.PlaySound.assert_called_once_with(
+            self._wav_path("completed"), self._play_flags()
+        )
+
+    def test_permission_signal_does_not_play(self) -> None:
+        app = self.make_app()
+        app.tui_roots = self._root()
+        app.events.put(
+            (
+                "event",
+                self.server,
+                {
+                    "type": "permission.asked",
+                    "data": {
+                        "id": "form_1",
+                        "requestID": "req_1",
+                        "sessionID": "ses_1",
+                    },
+                },
+            )
+        )
+
         with mock.patch.object(app, "_render"):
             app._drain_events()
 
-        app.sounds.play.assert_called_once_with("completed", "ses_1")
+        self.winsound.PlaySound.assert_not_called()
 
-    def test_event_for_hidden_session_does_not_play(self) -> None:
+    def test_event_without_tui_registration_does_not_play(self) -> None:
         app = self.make_app()
-        app.sounds = mock.Mock()
-        app.store._sessions[(self.server, "ses_hidden")] = widget.SessionState(
-            server_url=self.server,
-            session_id="ses_hidden",
-            active=True,
-            last_active=0.0,
+        app.events.put(
+            (
+                "event",
+                self.server,
+                {
+                    "type": "session.status",
+                    "data": {"sessionID": "ses_1", "status": "busy"},
+                },
+            )
         )
         app.events.put(
             (
@@ -1344,18 +1390,92 @@ class SoundWiringTests(unittest.TestCase):
                 self.server,
                 {
                     "type": "session.status",
-                    "data": {"sessionID": "ses_hidden", "status": "idle"},
+                    "data": {"sessionID": "ses_1", "status": "idle"},
                 },
             )
         )
 
-        with (
-            mock.patch.object(widget.time, "time", side_effect=[0.0, 1000.0]),
-            mock.patch.object(app, "_render"),
-        ):
+        with mock.patch.object(app, "_render"):
             app._drain_events()
 
-        app.sounds.play.assert_not_called()
+        self.winsound.PlaySound.assert_not_called()
+
+    def test_event_for_registration_of_other_server_does_not_play(self) -> None:
+        app = self.make_app()
+        app.tui_roots = [
+            widget.TuiRegistration(
+                "tui_other",
+                10,
+                r"F:\Projects\Alpha",
+                "ses_1",
+                "http://127.0.0.1:2",
+            )
+        ]
+        app.events.put(
+            (
+                "event",
+                self.server,
+                {
+                    "type": "session.status",
+                    "data": {"sessionID": "ses_1", "status": "busy"},
+                },
+            )
+        )
+        app.events.put(
+            (
+                "event",
+                self.server,
+                {
+                    "type": "session.status",
+                    "data": {"sessionID": "ses_1", "status": "idle"},
+                },
+            )
+        )
+
+        with mock.patch.object(app, "_render"):
+            app._drain_events()
+
+        self.winsound.PlaySound.assert_not_called()
+
+    def test_event_without_explicit_session_id_does_not_play(self) -> None:
+        app = self.make_app()
+        app.tui_roots = self._root()
+        app.events.put(
+            (
+                "event",
+                self.server,
+                {"type": "session.status", "data": {"id": "ses_1", "status": "busy"}},
+            )
+        )
+        app.events.put(
+            (
+                "event",
+                self.server,
+                {"type": "session.status", "data": {"id": "ses_1", "status": "idle"}},
+            )
+        )
+
+        with mock.patch.object(app, "_render"):
+            app._drain_events()
+
+        self.winsound.PlaySound.assert_not_called()
+
+    def test_event_for_session_outside_open_chats_does_not_play(self) -> None:
+        app = self.make_app()
+        app.tui_roots = self._root("ses_open")
+        app.events.put(
+            (
+                "bootstrap",
+                self.server,
+                ([{"id": "ses_open"}, {"id": "ses_hidden"}], set(), {}, {}),
+            )
+        )
+        app.events.put(self._question_event("ses_hidden"))
+
+        with mock.patch.object(app, "_render"):
+            app._drain_events()
+
+        self.winsound.PlaySound.assert_not_called()
 
     def test_control_events_never_play(self) -> None:
         app = self.make_app()
@@ -1403,15 +1523,16 @@ class SoundWiringTests(unittest.TestCase):
 
         self.winsound.PlaySound.assert_called_once()
         self.winsound.MessageBeep.assert_not_called()
-        self.assertFalse(hasattr(app, "_notify"))
 
 
 class SoundPlayerTests(unittest.TestCase):
     def test_plays_each_kind_once_per_session_within_cooldown(self):
         winsound = mock.Mock(SND_FILENAME=0x00020000, SND_ASYNC=0x0001)
         flags = winsound.SND_FILENAME | winsound.SND_ASYNC
+        question = _sound_path("question")
+        completed = _sound_path("completed")
         player = widget.SoundPlayer(
-            paths={"question": "question.wav", "completed": "completed.wav"},
+            paths={"question": question, "completed": completed},
             muted=lambda: False,
             focused=lambda: False,
             winsound_module=winsound,
@@ -1425,23 +1546,23 @@ class SoundPlayerTests(unittest.TestCase):
         self.assertEqual(
             winsound.PlaySound.call_args_list,
             [
-                mock.call("question.wav", flags),
-                mock.call("question.wav", flags),
-                mock.call("completed.wav", flags),
-                mock.call("question.wav", flags),
+                mock.call(question, flags),
+                mock.call(question, flags),
+                mock.call(completed, flags),
+                mock.call(question, flags),
             ],
         )
 
     def test_mute_and_focus_suppress_sound(self):
         winsound = mock.Mock()
         muted_player = widget.SoundPlayer(
-            paths={"question": "q.wav"},
+            paths={"question": _sound_path("question")},
             muted=lambda: True,
             focused=lambda: False,
             winsound_module=winsound,
         )
         focused_player = widget.SoundPlayer(
-            paths={"question": "q.wav"},
+            paths={"question": _sound_path("question")},
             muted=lambda: False,
             focused=lambda: True,
             winsound_module=winsound,
@@ -1464,8 +1585,9 @@ class SoundPlayerTests(unittest.TestCase):
     def test_play_sound_error_does_not_consume_cooldown(self):
         winsound = mock.Mock(SND_FILENAME=0x00020000, SND_ASYNC=0x0001)
         flags = winsound.SND_FILENAME | winsound.SND_ASYNC
+        question = _sound_path("question")
         player = widget.SoundPlayer(
-            paths={"question": "question.wav"},
+            paths={"question": question},
             muted=lambda: False,
             focused=lambda: False,
             winsound_module=winsound,
@@ -1479,22 +1601,36 @@ class SoundPlayerTests(unittest.TestCase):
         self.assertTrue(player.play("question", "ses_1", now=100.0))
         self.assertEqual(
             winsound.PlaySound.call_args_list,
-            [mock.call("question.wav", flags), mock.call("question.wav", flags)],
+            [mock.call(question, flags), mock.call(question, flags)],
         )
+
+    def test_missing_wav_file_does_not_play_or_consume_cooldown(self):
+        winsound = mock.Mock(SND_FILENAME=0x00020000, SND_ASYNC=0x0001)
+        player = widget.SoundPlayer(
+            paths={"question": _sound_path("missing")},
+            muted=lambda: False,
+            focused=lambda: False,
+            winsound_module=winsound,
+        )
+
+        self.assertFalse(player.play("question", "ses_1", now=100.0))
+        winsound.PlaySound.assert_not_called()
+        self.assertEqual(player.last_played, {})
 
     def test_uses_current_module_winsound_when_not_injected(self):
         with mock.patch("widget.winsound") as winsound:
             winsound.SND_FILENAME = 0x00020000
             winsound.SND_ASYNC = 0x0001
+            question = _sound_path("question")
             player = widget.SoundPlayer(
-                paths={"question": "question.wav"},
+                paths={"question": question},
                 muted=lambda: False,
                 focused=lambda: False,
             )
 
             self.assertTrue(player.play("question", "ses_1", now=1.0))
             winsound.PlaySound.assert_called_once_with(
-                "question.wav", winsound.SND_FILENAME | winsound.SND_ASYNC
+                question, winsound.SND_FILENAME | winsound.SND_ASYNC
             )
 
 
