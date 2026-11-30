@@ -1784,6 +1784,15 @@ class AuroraWindow(QWidget):
         self.transient_message = ""
         self._transient_token = ""
         self.muted = False
+        sound_dir = Path(__file__).resolve().parent / "assets" / "sounds"
+        self.sounds = SoundPlayer(
+            {
+                "question": str(sound_dir / "question.wav"),
+                "completed": str(sound_dir / "completed.wav"),
+            },
+            lambda: self.muted,
+            self.isActiveWindow,
+        )
         self.drag = DragTracker()
         self.hover_key: tuple[str, str] | None = None
         self.positioned = False
@@ -2032,7 +2041,19 @@ class AuroraWindow(QWidget):
                 elif kind == "event":
                     signals = self.store.apply_event(server_url, payload)
                     if signals:
-                        self._notify()
+                        data = payload.get("data") or {}
+                        session_id = str(
+                            data.get("sessionID") or data.get("id") or ""
+                        )
+                        if session_id in {
+                            row.session_id
+                            for row in self.store.visible_rows(self.tui_roots)
+                        }:
+                            for signal in signals:
+                                sound_kind = (
+                                    "question" if signal == "question" else "completed"
+                                )
+                                self.sounds.play(sound_kind, session_id)
                 elif kind == "navigation":
                     snapshot, tui_pid, hwnd, message = payload
                     self._apply_navigation(snapshot, tui_pid, hwnd, message)
@@ -2340,10 +2361,6 @@ class AuroraWindow(QWidget):
             return
         self.transient_message = ""
         self._render()
-
-    def _notify(self) -> None:
-        if not self.muted and winsound is not None:
-            winsound.MessageBeep(winsound.MB_ICONASTERISK)
 
     def toggle_mute(self) -> None:
         self.muted = not self.muted

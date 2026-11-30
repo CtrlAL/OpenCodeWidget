@@ -1243,6 +1243,169 @@ class NavigationThreadingTests(unittest.TestCase):
             render.assert_called_once()
 
 
+class SoundWiringTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        from PySide6.QtWidgets import QApplication
+
+        cls.app = QApplication.instance() or QApplication([])
+        cls.app.setQuitOnLastWindowClosed(False)
+
+    def setUp(self) -> None:
+        self.server = "http://127.0.0.1:28894"
+        patcher = mock.patch("widget.winsound")
+        self.winsound = patcher.start()
+        self.winsound.SND_FILENAME = 0x00020000
+        self.winsound.SND_ASYNC = 0x0001
+        self.addCleanup(patcher.stop)
+
+    def make_app(self) -> widget.AuroraWindow:
+        window = widget.AuroraWindow(autostart=False)
+        self.addCleanup(window.close)
+        return window
+
+    def _root(self, session_id: str = "ses_1") -> list[widget.TuiRegistration]:
+        return [
+            widget.TuiRegistration(
+                "tui_a", 10, r"F:\Projects\Alpha", session_id, self.server
+            )
+        ]
+
+    def _question_event(self, form_id: str = "form_1") -> tuple[str, str, dict[str, Any]]:
+        return (
+            "event",
+            self.server,
+            {
+                "type": "form.created",
+                "data": {
+                    "id": form_id,
+                    "sessionID": "ses_1",
+                    "kind": "question",
+                },
+            },
+        )
+
+    def test_question_event_plays_once_for_visible_session(self) -> None:
+        app = self.make_app()
+        app.tui_roots = self._root()
+        event = self._question_event()
+
+        with mock.patch.object(app.sounds, "play", wraps=app.sounds.play) as play:
+            with mock.patch.object(app, "_render"):
+                app.events.put(event)
+                app.events.put(event)
+                app._drain_events()
+
+        play.assert_called_once_with("question", "ses_1")
+        self.winsound.PlaySound.assert_called_once()
+
+    def test_busy_to_idle_plays_completed_for_visible_session(self) -> None:
+        app = self.make_app()
+        app.tui_roots = self._root()
+        app.sounds = mock.Mock()
+
+        app.events.put(
+            (
+                "event",
+                self.server,
+                {
+                    "type": "session.status",
+                    "data": {"sessionID": "ses_1", "status": "busy"},
+                },
+            )
+        )
+        app.events.put(
+            (
+                "event",
+                self.server,
+                {
+                    "type": "session.status",
+                    "data": {"sessionID": "ses_1", "status": "idle"},
+                },
+            )
+        )
+        with mock.patch.object(app, "_render"):
+            app._drain_events()
+
+        app.sounds.play.assert_called_once_with("completed", "ses_1")
+
+    def test_event_for_hidden_session_does_not_play(self) -> None:
+        app = self.make_app()
+        app.sounds = mock.Mock()
+        app.store._sessions[(self.server, "ses_hidden")] = widget.SessionState(
+            server_url=self.server,
+            session_id="ses_hidden",
+            active=True,
+            last_active=0.0,
+        )
+        app.events.put(
+            (
+                "event",
+                self.server,
+                {
+                    "type": "session.status",
+                    "data": {"sessionID": "ses_hidden", "status": "idle"},
+                },
+            )
+        )
+
+        with (
+            mock.patch.object(widget.time, "time", side_effect=[0.0, 1000.0]),
+            mock.patch.object(app, "_render"),
+        ):
+            app._drain_events()
+
+        app.sounds.play.assert_not_called()
+
+    def test_control_events_never_play(self) -> None:
+        app = self.make_app()
+        app.sounds = mock.Mock()
+        for message in (
+            ("bootstrap", self.server, ([], set(), {}, {})),
+            ("services", "", []),
+            ("tuis", self.server, []),
+            ("tuis_error", self.server, None),
+            ("connection", self.server, None),
+            ("navigation", self.server, (None, None, 0, "")),
+        ):
+            app.events.put(message)
+
+        with mock.patch.object(app, "_render"):
+            app._drain_events()
+
+        app.sounds.play.assert_not_called()
+
+    def test_muted_and_active_window_suppress_real_play_sound(self) -> None:
+        muted_app = self.make_app()
+        muted_app.tui_roots = self._root()
+        muted_app.muted = True
+        with mock.patch.object(muted_app, "_render"):
+            muted_app.events.put(self._question_event())
+            muted_app._drain_events()
+
+        with mock.patch.object(
+            widget.AuroraWindow, "isActiveWindow", return_value=True
+        ):
+            focused_app = self.make_app()
+        focused_app.tui_roots = self._root()
+        with mock.patch.object(focused_app, "_render"):
+            focused_app.events.put(self._question_event())
+            focused_app._drain_events()
+
+        self.winsound.PlaySound.assert_not_called()
+
+    def test_legacy_message_beep_is_not_used(self) -> None:
+        app = self.make_app()
+        app.tui_roots = self._root()
+        with mock.patch.object(app, "_render"):
+            app.events.put(self._question_event())
+            app._drain_events()
+
+        self.winsound.PlaySound.assert_called_once()
+        self.winsound.MessageBeep.assert_not_called()
+        self.assertFalse(hasattr(app, "_notify"))
+
+
 class SoundPlayerTests(unittest.TestCase):
     def test_plays_each_kind_once_per_session_within_cooldown(self):
         winsound = mock.Mock(SND_FILENAME=0x00020000, SND_ASYNC=0x0001)
