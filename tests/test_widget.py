@@ -857,6 +857,53 @@ class ProcessSelectionTests(unittest.TestCase):
         self.assertEqual(selected.hwnd, 400)
 
 
+class Win32ActivationTests(unittest.TestCase):
+    """Focusing an existing terminal must not change its window state."""
+
+    HWND = 4242
+    SW_RESTORE = 9
+
+    @contextlib.contextmanager
+    def _win32(self, iconic: bool, zoomed: bool = False):
+        user32 = mock.Mock()
+        user32.IsIconic.return_value = iconic
+        user32.IsZoomed.return_value = zoomed
+        user32.GetForegroundWindow.return_value = 9001
+        user32.GetWindowThreadProcessId.return_value = 77
+        user32.AttachThreadInput.return_value = True
+        user32.SetForegroundWindow.return_value = True
+        kernel32 = mock.Mock()
+        kernel32.GetCurrentThreadId.return_value = 55
+        windll = mock.Mock(user32=user32, kernel32=kernel32)
+        with (
+            mock.patch.object(widget.os, "name", "nt"),
+            mock.patch.object(widget.ctypes, "windll", windll, create=True),
+        ):
+            yield user32, kernel32
+
+    def test_visible_windows_are_focused_without_show_window(self) -> None:
+        for zoomed in (False, True):
+            with self.subTest(zoomed=zoomed), self._win32(
+                iconic=False, zoomed=zoomed
+            ) as (user32, _):
+                activated = widget.activate_window(self.HWND)
+
+            self.assertTrue(activated)
+            user32.ShowWindow.assert_not_called()
+            user32.IsIconic.assert_called_once_with(self.HWND)
+            user32.IsZoomed.assert_not_called()
+            user32.SetForegroundWindow.assert_called_once_with(self.HWND)
+
+    def test_minimized_window_is_restored_once_then_focused(self) -> None:
+        with self._win32(iconic=True) as (user32, _):
+            activated = widget.activate_window(self.HWND)
+
+        self.assertTrue(activated)
+        user32.IsIconic.assert_called_once_with(self.HWND)
+        user32.ShowWindow.assert_called_once_with(self.HWND, self.SW_RESTORE)
+        user32.SetForegroundWindow.assert_called_once_with(self.HWND)
+
+
 class NavigationTests(unittest.TestCase):
     def _client(self):
         return widget.OpenCodeClient(
@@ -1121,6 +1168,33 @@ class NavigationThreadingTests(unittest.TestCase):
         self.assertTrue(daemon)
         self.assertEqual(len(args), 1)
         return args[0]
+
+    @contextlib.contextmanager
+    def _forbid_process_creation(self):
+        forbidden = mock.Mock(
+            side_effect=AssertionError("navigation must not start a process")
+        )
+        create_process = mock.Mock()
+        shell_execute = mock.Mock()
+        windll = mock.Mock(
+            kernel32=mock.Mock(CreateProcessW=create_process),
+            shell32=mock.Mock(ShellExecuteW=shell_execute),
+        )
+        with (
+            mock.patch.object(widget.subprocess, "Popen", forbidden, create=True),
+            mock.patch.object(widget.subprocess, "run", forbidden, create=True),
+            mock.patch.object(widget.subprocess, "call", forbidden, create=True),
+            mock.patch.object(widget.subprocess, "check_call", forbidden, create=True),
+            mock.patch.object(widget.subprocess, "check_output", forbidden, create=True),
+            mock.patch.object(widget.os, "system", forbidden, create=True),
+            mock.patch.object(widget.os, "popen", forbidden, create=True),
+            mock.patch.object(widget.os, "startfile", forbidden, create=True),
+            mock.patch.object(widget.os, "spawnv", forbidden, create=True),
+            mock.patch.object(widget.os, "posix_spawn", forbidden, create=True),
+            mock.patch.object(widget.os, "execv", forbidden, create=True),
+            mock.patch.object(widget.ctypes, "windll", windll, create=True),
+        ):
+            yield forbidden, create_process, shell_execute
 
     def test_focus_session_captures_immutable_routing_snapshot(self) -> None:
         snapshot = self._captured_snapshot()
@@ -1850,6 +1924,41 @@ class NavigationThreadingTests(unittest.TestCase):
             self.window._apply_navigation(*payload)
         activate.assert_not_called()
         show.assert_called_once_with(widget.NAVIGATION_FAILURE_MESSAGE)
+
+    def test_worker_focuses_last_known_pid_without_starting_a_process(self) -> None:
+        snapshot = self._captured_snapshot(tui_id="tui_a", tui_pid=4242)
+        client = mock.Mock()
+        client.list_tuis.return_value = []
+        snapshot = dataclasses.replace(snapshot, client=client)
+        processes = [
+            widget.ProcessInfo(4242, 30, "opencode.exe", "opencode.exe"),
+            widget.ProcessInfo(30, 1, "WindowsTerminal.exe", "wt.exe"),
+        ]
+        windows = [widget.WindowInfo(99, 30, "Alpha - Windows Terminal")]
+        with (
+            mock.patch.object(widget, "list_processes", return_value=processes),
+            mock.patch.object(widget, "list_windows", return_value=windows),
+            mock.patch.object(
+                widget, "choose_terminal_window", wraps=widget.choose_terminal_window
+            ) as choose,
+            self._forbid_process_creation() as (
+                forbidden,
+                create_process,
+                shell_execute,
+            ),
+        ):
+            self.window._navigate_to_session(snapshot)
+
+        client.select_session.assert_not_called()
+        choose.assert_called_once_with(processes, windows, 4242)
+        _, _, payload = self.window.events.get_nowait()
+        _, tui_pid, hwnd, message = payload
+        self.assertEqual(tui_pid, 4242)
+        self.assertEqual(hwnd, 99)
+        self.assertEqual(message, widget.NAVIGATION_FAILURE_MESSAGE)
+        forbidden.assert_not_called()
+        create_process.assert_not_called()
+        shell_execute.assert_not_called()
 
     def test_worker_rejects_empty_tui_id_without_false_success(self) -> None:
         snapshot = self._captured_snapshot(tui_id="", tui_pid=None)

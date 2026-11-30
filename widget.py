@@ -1199,7 +1199,8 @@ def activate_window(hwnd: int) -> bool:
     SW_RESTORE = 9
     VK_MENU = 0x12
     KEYEVENTF_KEYUP = 0x0002
-    user32.ShowWindow(hwnd, SW_RESTORE)
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, SW_RESTORE)
     foreground = user32.GetForegroundWindow()
     current_thread = ctypes.windll.kernel32.GetCurrentThreadId()
     target_thread = user32.GetWindowThreadProcessId(hwnd, None)
