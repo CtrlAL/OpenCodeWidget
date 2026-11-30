@@ -92,7 +92,7 @@ CONNECTION_RECONNECT_MESSAGE = "Переподключение…"
 NO_PLUGIN_MESSAGE = "Plugin not loaded in any TUI"
 NO_SERVICE_MESSAGE = "OpenCode service not found"
 ROUTING_EVENT_KINDS = frozenset(
-    {"tuis", "tuis_error", "bootstrap", "event", "connection"}
+    {"tuis", "tuis_error", "bootstrap", "event", "connection", "navigation"}
 )
 QueueEvent = tuple[str, str, Any, str] | tuple[str, str, Any]
 STATUS_COLORS = {
@@ -761,8 +761,9 @@ class NavigationSnapshot:
     request_id: str
     tui_instance_id: str
     tui_pid: int | None = None
-    # Private worker timing marker; never surfaced in snapshots or docs.
+    # Private worker markers; never surfaced in snapshots, logs or docs.
     route_acked_at: float | None = None
+    generation: str | None = None
 
 
 @dataclass(frozen=True)
@@ -2004,6 +2005,7 @@ class AuroraWindow(QWidget):
         self.poll_workers: dict[str, TuiPollWorker] = {}
         self.clients: dict[str, OpenCodeClient] = {}
         self._route_ack_overrides: dict[tuple[str, str], RouteAckOverride] = {}
+        self._last_poll_started_at: dict[tuple[str, str | None], float] = {}
         self.transient_message = ""
         self._transient_token = ""
         self.muted = False
@@ -2273,6 +2275,11 @@ class AuroraWindow(QWidget):
         self.worker_generations.pop(server_url, None)
         self.connection_sticky.pop(server_url, None)
         self._clear_route_ack_overrides(server_url)
+        self._last_poll_started_at = {
+            key: value
+            for key, value in self._last_poll_started_at.items()
+            if key[0] != server_url
+        }
 
     def _clear_route_ack_overrides(self, server_url: str) -> None:
         self._route_ack_overrides = {
@@ -2305,12 +2312,20 @@ class AuroraWindow(QWidget):
                 else:
                     kind, server_url, payload = message
                     generation = None
+                event_generation = generation
+                if kind == "navigation" and event_generation is None:
+                    # Production snapshots carry the worker generation captured
+                    # at click time; explicit 4-field events may carry it too.
+                    payload_snapshot = (
+                        payload[0] if isinstance(payload, tuple) and payload else None
+                    )
+                    event_generation = getattr(payload_snapshot, "generation", None)
                 if kind in ROUTING_EVENT_KINDS:
                     if server_url not in self.active_service_urls:
                         continue
                     if (
-                        generation is not None
-                        and generation != self.worker_generations.get(server_url)
+                        event_generation is not None
+                        and event_generation != self.worker_generations.get(server_url)
                     ):
                         continue
                 if kind == "services":
@@ -2335,6 +2350,12 @@ class AuroraWindow(QWidget):
                     self._refresh_connection_message()
                 elif kind == "tuis":
                     observation = self._normalize_tui_observation(payload)
+                    # Unmarked legacy observations normalize to inf and win over
+                    # every finite ACK. The generation key keeps a restarted
+                    # worker from inheriting the previous worker's marker.
+                    self._last_poll_started_at[(server_url, generation)] = (
+                        observation.started_at
+                    )
                     incoming = self._apply_route_ack_overrides(
                         server_url, observation.tuis, observation.started_at
                     )
@@ -2422,7 +2443,8 @@ class AuroraWindow(QWidget):
         }
         for key in list(self._route_ack_overrides):
             if key[0] == server_url and key not in incoming_keys:
-                if started_at > self._route_ack_overrides[key].acked_at:
+                # A poll starting exactly at the ACK is authoritative.
+                if started_at >= self._route_ack_overrides[key].acked_at:
                     self._route_ack_overrides.pop(key, None)
 
         resolved: list[TuiRegistration] = []
@@ -2432,7 +2454,7 @@ class AuroraWindow(QWidget):
             if override is None:
                 resolved.append(registration)
                 continue
-            if started_at <= override.acked_at:
+            if started_at < override.acked_at:
                 resolved.append(
                     dataclasses.replace(
                         registration,
@@ -2445,7 +2467,7 @@ class AuroraWindow(QWidget):
             resolved.append(registration)
 
         # A post-ACK old poll must not erase a locally acknowledged registration.
-        if started_at <= max(
+        if started_at < max(
             (
                 override.acked_at
                 for (override_server, _), override in self._route_ack_overrides.items()
@@ -2699,6 +2721,7 @@ class AuroraWindow(QWidget):
             request_id=uuid.uuid4().hex,
             tui_instance_id=tui_id,
             tui_pid=tui_pid,
+            generation=self.worker_generations.get(state.server_url),
         )
         threading.Thread(
             target=self._navigate_to_session, args=(snapshot,), daemon=True
@@ -2849,23 +2872,35 @@ class AuroraWindow(QWidget):
         # The ack from selectSession is authoritative for routing metadata even
         # when the OS refuses to bring the acknowledged window to the front.
         if route_ok and snapshot is not None:
-            self._update_routed_registration(snapshot, tui_pid)
-            ack_pid = tui_pid if tui_pid is not None else snapshot.tui_pid
-            if ack_pid is not None and snapshot.tui_instance_id:
-                # Manually injected snapshots without a worker marker fall back
-                # to drain time; production snapshots carry the RPC ACK time.
-                acked_at = (
-                    snapshot.route_acked_at
-                    if snapshot.route_acked_at is not None
-                    else time.monotonic()
+            acked_at = snapshot.route_acked_at
+            last_poll_at = None
+            if acked_at is not None:
+                last_poll_at = self._last_poll_started_at.get(
+                    (snapshot.server_url, snapshot.generation)
                 )
-                self._route_ack_overrides[
-                    (snapshot.server_url, snapshot.tui_instance_id)
-                ] = RouteAckOverride(
-                    current_session_id=snapshot.session_id,
-                    pid=ack_pid,
-                    acked_at=acked_at,
-                )
+            # Equality means the poll started at the ACK: the poll is
+            # authoritative and the late navigation must not touch route state.
+            superseded = (
+                acked_at is not None
+                and last_poll_at is not None
+                and acked_at <= last_poll_at
+            )
+            if not superseded:
+                self._update_routed_registration(snapshot, tui_pid)
+                ack_pid = tui_pid if tui_pid is not None else snapshot.tui_pid
+                if ack_pid is not None and snapshot.tui_instance_id:
+                    # Manually injected snapshots without a worker marker fall
+                    # back to drain time; production ones carry the RPC ACK.
+                    override_acked_at = (
+                        acked_at if acked_at is not None else time.monotonic()
+                    )
+                    self._route_ack_overrides[
+                        (snapshot.server_url, snapshot.tui_instance_id)
+                    ] = RouteAckOverride(
+                        current_session_id=snapshot.session_id,
+                        pid=ack_pid,
+                        acked_at=override_acked_at,
+                    )
         success = route_ok and activated
         self._show_transient(
             NAVIGATION_SUCCESS_MESSAGE if success else NAVIGATION_FAILURE_MESSAGE

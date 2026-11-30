@@ -1196,11 +1196,49 @@ class NavigationThreadingTests(unittest.TestCase):
         client.select_session.assert_called_once_with(
             tui_id, "ses_child", snapshot.request_id
         )
-        event = self.window.events.get_nowait()
-        self.assertEqual(event[0], "navigation")
+        earlier_events = []
+        while True:
+            event = self.window.events.get_nowait()
+            if event[0] == "navigation":
+                break
+            earlier_events.append(event)
+        for earlier in earlier_events:
+            self.window.events.put(earlier)
         self.assertEqual(event[1], self.server)
         self.assertEqual(event[2][3], "")
         return event
+
+    def _poll_event(
+        self,
+        registrations: tuple[widget.TuiRegistration, ...],
+        started_at: float,
+        *,
+        generation: str | None = None,
+    ) -> tuple[str, str, Any, str] | tuple[str, str, Any]:
+        event: tuple[str, str, Any] = (
+            "tuis",
+            self.server,
+            widget.TuiPollObservation(registrations, started_at),
+        )
+        return event if generation is None else (*event, generation)
+
+    @contextlib.contextmanager
+    def _drain_navigation(self, *, now: float = 20.0):
+        with (
+            mock.patch.object(widget, "activate_window", return_value=True) as activate,
+            mock.patch.object(self.window, "_show_transient") as show,
+            mock.patch.object(self.window, "_render"),
+            mock.patch.object(widget.time, "monotonic", return_value=now),
+        ):
+            self.window._drain_events()
+            yield activate, show
+
+    def _route_of(self, tui_id: str = "tui_a") -> widget.TuiRegistration:
+        return next(
+            item
+            for item in self.window.tui_roots
+            if item.tui_instance_id == tui_id
+        )
 
     @contextlib.contextmanager
     def _forbid_process_creation(self):
@@ -1636,7 +1674,7 @@ class NavigationThreadingTests(unittest.TestCase):
         self.assertEqual(self.window.connection_sticky, {live: widget.NO_PLUGIN_MESSAGE})
         self.assertEqual(self.window.store._sessions, baseline_sessions)
 
-    def test_navigation_from_retired_server_still_reports_neutral_result(self) -> None:
+    def test_navigation_from_retired_server_is_ignored(self) -> None:
         stale = self.server
         self.window.active_service_urls = {self.other_server}
         snapshot = self._captured_snapshot()
@@ -1655,7 +1693,7 @@ class NavigationThreadingTests(unittest.TestCase):
         ):
             self.window._drain_events()
 
-        show.assert_called_once_with(widget.NAVIGATION_FAILURE_MESSAGE)
+        show.assert_not_called()
 
     def test_reappearing_service_recreates_workers_with_fresh_stop_event(self) -> None:
         stale = self.server
@@ -2508,6 +2546,159 @@ class NavigationThreadingTests(unittest.TestCase):
             item for item in self.window.tui_roots if item.tui_instance_id == "tui_a"
         )
         self.assertEqual((routed.current_session_id, routed.pid), ("ses_child", 4243))
+
+    def test_poll_applied_before_older_worker_ack_wins(self) -> None:
+        poll_root = widget.TuiRegistration(
+            "tui_a", 5151, "C:/p", "ses_new", self.server
+        )
+        self.window.events.put(self._poll_event((poll_root,), 11.0))
+        self.window.events.put(
+            self._queue_worker_ack(tui_id="tui_a", pid=4242, acked_at=10.0)
+        )
+        with self._drain_navigation() as (_, show):
+            pass
+        routed = self._route_of()
+        self.assertEqual((routed.current_session_id, routed.pid), ("ses_new", 5151))
+        self.assertNotIn((self.server, "tui_a"), self.window._route_ack_overrides)
+        show.assert_called_once_with(widget.NAVIGATION_SUCCESS_MESSAGE)
+
+        later_root = widget.TuiRegistration(
+            "tui_a", 6161, "C:/p", "ses_later", self.server
+        )
+        self.window.events.put(self._poll_event((later_root,), 12.0))
+        with self._drain_navigation():
+            pass
+        routed = self._route_of()
+        self.assertEqual((routed.current_session_id, routed.pid), ("ses_later", 6161))
+
+    def test_legacy_unmarked_poll_supersedes_timestamped_ack(self) -> None:
+        poll_root = widget.TuiRegistration(
+            "tui_a", 5151, "C:/p", "ses_legacy", self.server
+        )
+        # Explicit unmarked payload: normalization must treat it as inf.
+        self.window.events.put(("tuis", self.server, (poll_root,)))
+        self.window.events.put(
+            self._queue_worker_ack(tui_id="tui_a", pid=4242, acked_at=10.0)
+        )
+        with self._drain_navigation():
+            pass
+        routed = self._route_of()
+        self.assertEqual((routed.current_session_id, routed.pid), ("ses_legacy", 5151))
+        self.assertNotIn((self.server, "tui_a"), self.window._route_ack_overrides)
+
+    def test_poll_starting_exactly_at_ack_is_authoritative_in_both_orders(self) -> None:
+        poll_root = widget.TuiRegistration(
+            "tui_a", 5151, "C:/p", "ses_boundary", self.server
+        )
+        self.window.events.put(self._poll_event((poll_root,), 10.0))
+        self.window.events.put(
+            self._queue_worker_ack(tui_id="tui_a", pid=4242, acked_at=10.0)
+        )
+        with self._drain_navigation():
+            pass
+        routed = self._route_of()
+        self.assertEqual((routed.current_session_id, routed.pid), ("ses_boundary", 5151))
+
+        self.window.tui_roots = [
+            widget.TuiRegistration("tui_a", 4242, "C:/p", "ses_other", self.server)
+        ]
+        self.window.events.put(
+            self._queue_worker_ack(tui_id="tui_a", pid=4242, acked_at=10.0)
+        )
+        self.window.events.put(self._poll_event((poll_root,), 10.0))
+        with self._drain_navigation():
+            pass
+        routed = self._route_of()
+        self.assertEqual((routed.current_session_id, routed.pid), ("ses_boundary", 5151))
+
+    def test_focus_session_tags_navigation_with_current_generation(self) -> None:
+        self._install_workers(self.server)
+        generation = self.window.worker_generations[self.server]
+        snapshot = self._captured_snapshot(tui_id="tui_a", tui_pid=10)
+        self.assertEqual(getattr(snapshot, "generation", None), generation)
+        self.window._queue_navigation(snapshot, 10, "", hwnd=99)
+        event = self.window.events.get_nowait()
+        self.assertEqual(len(event), 3)
+        self.assertEqual((event[0], event[1]), ("navigation", self.server))
+        self.assertEqual(event[2][0], snapshot)
+        self.assertEqual(event[2][0].generation, generation)
+
+    def test_stale_generation_navigation_is_ignored_after_service_restart(self) -> None:
+        self._install_workers(self.server)
+        old_generation = self.window.worker_generations[self.server]
+        stale_snapshot = self._captured_snapshot(tui_id="tui_a", tui_pid=10)
+        self.window.tui_roots = [
+            widget.TuiRegistration("tui_a", 10, "C:/p", "ses_other", self.server)
+        ]
+        before = list(self.window.tui_roots)
+
+        self.window._retire_service(self.server)
+        self._install_workers(self.server)
+        current_generation = self.window.worker_generations[self.server]
+        self.assertNotEqual(current_generation, old_generation)
+
+        self.window.events.put(
+            ("navigation", self.server, (stale_snapshot, 10, 99, ""))
+        )
+        with self._drain_navigation() as (activate, show):
+            pass
+        activate.assert_not_called()
+        show.assert_not_called()
+        self.assertEqual(self.window.tui_roots, before)
+        self.assertEqual(self.window._route_ack_overrides, {})
+
+        current_snapshot = self._captured_snapshot(tui_id="tui_a", tui_pid=10)
+        self.assertEqual(current_snapshot.generation, current_generation)
+        self.window.events.put(
+            ("navigation", self.server, (current_snapshot, 10, 99, ""))
+        )
+        with self._drain_navigation() as (activate, show):
+            pass
+        activate.assert_called_once_with(99)
+        show.assert_called_once_with(widget.NAVIGATION_SUCCESS_MESSAGE)
+        self.assertEqual(self._route_of().current_session_id, "ses_child")
+
+    def test_navigation_for_inactive_service_is_ignored(self) -> None:
+        self._install_workers(self.server)
+        snapshot = self._captured_snapshot(tui_id="tui_a", tui_pid=10)
+        self.window.tui_roots = [
+            widget.TuiRegistration("tui_a", 10, "C:/p", "ses_other", self.server)
+        ]
+        before = list(self.window.tui_roots)
+        self.window.active_service_urls = {self.other_server}
+        self.assertEqual(
+            snapshot.generation, self.window.worker_generations[self.server]
+        )
+        self.window.events.put(
+            ("navigation", self.server, (snapshot, 10, 99, ""))
+        )
+        with self._drain_navigation() as (activate, show):
+            pass
+        activate.assert_not_called()
+        show.assert_not_called()
+        self.assertEqual(self.window.tui_roots, before)
+
+    def test_old_generation_poll_marker_does_not_block_new_generation_ack(self) -> None:
+        self._install_workers(self.server)
+        old_generation = self.window.worker_generations[self.server]
+        old_poll = widget.TuiRegistration(
+            "tui_a", 10, "C:/p", "ses_old_poll", self.server
+        )
+        self.window.events.put(
+            self._poll_event((old_poll,), 100.0, generation=old_generation)
+        )
+        with self._drain_navigation():
+            pass
+        self.assertEqual(self._route_of().current_session_id, "ses_old_poll")
+
+        self.window._retire_service(self.server)
+        self._install_workers(self.server)
+        self.window.events.put(
+            self._queue_worker_ack(tui_id="tui_a", pid=4242, acked_at=10.0)
+        )
+        with self._drain_navigation():
+            pass
+        self.assertEqual(self._route_of().current_session_id, "ses_child")
 
     def test_route_ack_overrides_are_scoped_and_cleared_on_retirement(self) -> None:
         self.window.active_service_urls = {self.server, self.other_server}
