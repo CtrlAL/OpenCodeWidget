@@ -81,18 +81,21 @@ Clicking a card targets the TUI that owns that card: the widget asks the
 not loaded, that TUI has gone, or the RPC is refused, the widget deliberately
 does **not** guess: it may focus the terminal by the last known PID, but shows
 the neutral `Точный переход недоступен` and never claims a child was selected.
-An acknowledged exact switch shows `Точный переход выполнен`.
+An acknowledged exact switch shows `Точный переход выполнен`. If window
+activation itself fails, the same neutral failure message is shown without the
+internal error text.
 
 ## Открытые чаты, вопросы и звуки
 
 - Открытые чаты строятся только по текущим сессиям живых зарегистрированных
-  TUI (`listTuis`); активные сессии без TUI не становятся верхнеуровневыми
-  карточками. Карточка idle остаётся видимой, пока сессия открыта в TUI.
+  TUI (`listTuis`, отдельный опрос каждые 5 с); активные сессии без TUI не
+  становятся верхнеуровневыми карточками. Карточка idle остаётся видимой, пока
+  сессия открыта в TUI. Статусы подключения хранятся отдельно для каждого
+  сервера.
 - Раскрывающийся список показывает только активных и ожидающих
   (active/waiting) субагентов: работа, вопрос, permission/retry и сессии,
   открытые в TUI. Завершённые idle-записи скрываются.
-- Символ `?` означает ожидающий вопрос. Состояние вопроса имеет приоритет над
-  `busy`; текст вопроса и ответы не сохраняются.
+- Символ `?` означает ожидающий вопрос; карточка показывает «ожидает ответа» и таймер ожидания. Приоритет статусов: `question`, `permission`, `retry`, `error`, `busy`, `idle`; текст вопроса и ответы не сохраняются.
 - `question.wav` играет при появлении вопроса, `completed.wav` — после
   завершения реальной работы. Звуки относятся только к открытым чатам.
 - Звук подавляется при `mute` и когда окно виджета в фокусе. Пути к WAV-файлам

@@ -604,6 +604,69 @@ class SessionStoreTests(unittest.TestCase):
         self.assertEqual(state.pending_questions, {"form_1"})
         self.assertEqual(state.status, "question")
 
+    def test_question_started_keeps_oldest_wait_until_last_form_is_closed(self) -> None:
+        def created(form_id: str) -> dict[str, Any]:
+            return {
+                "type": "form.created",
+                "data": {
+                    "id": form_id,
+                    "sessionID": "ses_1",
+                    "kind": "question",
+                },
+            }
+
+        def replied(form_id: str) -> dict[str, Any]:
+            return {
+                "type": "form.replied",
+                "data": {"id": form_id, "sessionID": "ses_1"},
+            }
+
+        with mock.patch.object(widget.time, "time", side_effect=[100, 101, 102, 103]):
+            self.store.apply_event("http://127.0.0.1:1", created("form_1"))
+            state = self.store.get("http://127.0.0.1:1", "ses_1")
+            self.assertEqual(state.question_started, 100)
+            self.store.apply_event("http://127.0.0.1:1", created("form_2"))
+            self.assertEqual(state.question_started, 100)
+            self.store.apply_event("http://127.0.0.1:1", replied("form_1"))
+            self.assertEqual(state.question_started, 100)
+            self.store.apply_event("http://127.0.0.1:1", replied("form_2"))
+            self.assertIsNone(state.question_started)
+
+    def test_idle_event_does_not_clear_a_pending_question(self) -> None:
+        with mock.patch.object(widget.time, "time", side_effect=[100, 101]):
+            self.store.apply_event(
+                "http://127.0.0.1:1",
+                {
+                    "type": "form.created",
+                    "data": {
+                        "id": "form_1",
+                        "sessionID": "ses_1",
+                        "kind": "question",
+                    },
+                },
+            )
+            self.store.apply_event(
+                "http://127.0.0.1:1",
+                {"type": "session.status", "data": {"sessionID": "ses_1", "status": "idle"}},
+            )
+        state = self.store.get("http://127.0.0.1:1", "ses_1")
+        self.assertEqual(state.status, "question")
+        self.assertEqual(state.pending_questions, {"form_1"})
+        self.assertEqual(state.question_started, 100)
+
+    def test_safe_snapshot_does_not_expose_question_timing(self) -> None:
+        self.store.bootstrap(self.server, [self.session], set(), {}, {})
+        self.store.apply_event(
+            self.server,
+            {
+                "type": "form.created",
+                "data": {"id": "form_1", "sessionID": "ses_root", "kind": "question"},
+            },
+        )
+        rows = self.store.safe_snapshot()
+        self.assertEqual(rows[0]["question"], True)
+        self.assertNotIn("question_started", rows[0])
+
 
 class SessionStateTests(unittest.TestCase):
     def test_question_status_has_priority_over_busy(self):
@@ -614,6 +677,129 @@ class SessionStateTests(unittest.TestCase):
             pending_questions={"form_1"},
         )
         self.assertEqual(state.status, "question")
+
+    def test_status_priority_is_question_permission_retry_error_busy_idle(self) -> None:
+        cases = (
+            (
+                "permission over error",
+                dict(error=True, pending_permissions={"p1"}),
+                "permission",
+            ),
+            (
+                "retry over error",
+                dict(error=True, retrying=True),
+                "retry",
+            ),
+            (
+                "error over busy",
+                dict(error=True, active=True),
+                "error",
+            ),
+            (
+                "error over idle",
+                dict(error=True),
+                "error",
+            ),
+            (
+                "question over permission",
+                dict(pending_questions={"q1"}, pending_permissions={"p1"}),
+                "question",
+            ),
+        )
+        for name, kwargs, expected in cases:
+            with self.subTest(name=name):
+                state = widget.SessionState(
+                    server_url="http://127.0.0.1:28894",
+                    session_id="ses_1",
+                    **kwargs,
+                )
+                self.assertEqual(state.status, expected)
+
+
+class TuiPollWorkerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        import queue
+        import threading
+
+        self.server = "http://127.0.0.1:28894"
+        self.endpoint = widget.ServiceEndpoint(self.server, "secret")
+        self.output: queue.Queue[tuple[str, str, object]] = queue.Queue()
+        self.stop = threading.Event()
+        self.registration = widget.TuiRegistration(
+            "tui_a", 10, "C:/p", "ses_a", self.server
+        )
+
+    def _run_worker(self, client: Any) -> None:
+        with mock.patch.object(widget, "OpenCodeClient", return_value=client) as factory:
+            worker = widget.TuiPollWorker(
+                self.endpoint, self.output, self.stop, interval=0
+            )
+            worker.run()
+        factory.assert_called_once_with(self.endpoint)
+
+    def test_poll_interval_constant_is_under_registry_ttl(self) -> None:
+        self.assertEqual(widget.TUI_POLL_INTERVAL, 5.0)
+
+    def test_poll_worker_polls_repeatedly_and_bootstraps_only_on_routing_change(self) -> None:
+        client = mock.Mock()
+        changed = dataclasses.replace(self.registration, current_session_id="ses_b")
+        calls = {"list": 0, "bootstrap": 0}
+
+        def list_tuis() -> list[widget.TuiRegistration]:
+            calls["list"] += 1
+            if calls["list"] < 3:
+                return [self.registration]
+            return [changed]
+
+        def bootstrap(*_args: Any, **_kwargs: Any) -> tuple[list, set, dict, dict]:
+            calls["bootstrap"] += 1
+            if calls["bootstrap"] == 2:
+                self.stop.set()
+            return [], set(), {}, {}
+
+        client.list_tuis.side_effect = list_tuis
+        client.bootstrap.side_effect = bootstrap
+
+        self._run_worker(client)
+        events = [self.output.get_nowait() for _ in range(self.output.qsize())]
+
+        self.assertEqual(calls["list"], 3)
+        self.assertEqual(
+            [event[0] for event in events],
+            ["tuis", "bootstrap", "tuis", "tuis", "bootstrap"],
+        )
+        self.assertEqual(
+            client.bootstrap.call_args_list,
+            [
+                mock.call(root_ids=["ses_a"]),
+                mock.call(root_ids=["ses_b"]),
+            ],
+        )
+        client.request.assert_not_called()
+
+    def test_poll_worker_emits_success_after_error_even_without_routing_change(self) -> None:
+        client = mock.Mock()
+        calls = {"list": 0}
+
+        def list_tuis() -> list[widget.TuiRegistration]:
+            calls["list"] += 1
+            if calls["list"] == 1:
+                raise RuntimeError("rpc-down")
+            return [self.registration]
+
+        def bootstrap(*_args: Any, **_kwargs: Any) -> tuple[list, set, dict, dict]:
+            self.stop.set()
+            return [], set(), {}, {}
+
+        client.list_tuis.side_effect = list_tuis
+        client.bootstrap.side_effect = bootstrap
+
+        self._run_worker(client)
+        events = [self.output.get_nowait() for _ in range(self.output.qsize())]
+
+        self.assertEqual(calls["list"], 2)
+        self.assertEqual([event[0] for event in events], ["tuis_error", "tuis", "bootstrap"])
+        client.bootstrap.assert_called_once_with(root_ids=["ses_a"])
 
 
 class ProcessSelectionTests(unittest.TestCase):
@@ -997,6 +1183,42 @@ class NavigationThreadingTests(unittest.TestCase):
         self.assertEqual(self.window.tui_roots, known)
         self.assertEqual(self.window.connection_message, "Переподключение…")
 
+    def test_tuis_error_is_sticky_only_until_that_server_recovers(self) -> None:
+        other_server = "http://127.0.0.1:28895"
+        own = widget.TuiRegistration(
+            "tui_a", 10, r"F:\Projects\Alpha", "ses_a", self.server
+        )
+        other = widget.TuiRegistration(
+            "tui_b", 20, r"F:\Projects\Beta", "ses_b", other_server
+        )
+        own_new = widget.TuiRegistration(
+            "tui_a_new", 11, r"F:\Projects\Alpha", "ses_a", self.server
+        )
+        self.window.tui_roots = [own, other]
+        self.window.events.put(("tuis_error", self.server, None))
+        with mock.patch.object(self.window, "_render"):
+            self.window._drain_events()
+        self.assertEqual(self.window.connection_message, "Переподключение…")
+        self.assertEqual(self.window.tui_roots, [own, other])
+
+        self.window.events.put(("tuis", other_server, [other]))
+        with mock.patch.object(self.window, "_render"):
+            self.window._drain_events()
+        self.assertEqual(self.window.connection_message, "Переподключение…")
+
+        self.window.events.put(("tuis", self.server, [own_new]))
+        with mock.patch.object(self.window, "_render"):
+            self.window._drain_events()
+        self.assertEqual(self.window.connection_message, "")
+        self.assertEqual(self.window.tui_roots, [other, own_new])
+
+        self.window.events.put(("tuis", self.server, []))
+        with mock.patch.object(self.window, "_render"):
+            self.window._drain_events()
+        self.assertEqual(
+            self.window.connection_message, "Plugin not loaded in any TUI"
+        )
+
     def test_tuis_error_then_bootstrap_keeps_reconnecting_message(self) -> None:
         known = [
             widget.TuiRegistration("tui_a", 10, r"F:\Projects\Alpha", "ses_child")
@@ -1048,30 +1270,50 @@ class NavigationThreadingTests(unittest.TestCase):
 
         self.assertEqual(self.window.tui_roots, [other, incoming])
 
-    def test_worker_emits_tuis_error_when_list_tuis_fails(self) -> None:
+    def test_event_worker_bootstraps_once_and_only_reads_sse(self) -> None:
         import queue
         import threading
 
         output: queue.Queue[tuple[str, str, object]] = queue.Queue()
         stop = threading.Event()
         client = mock.MagicMock()
-        client.list_tuis.side_effect = RuntimeError("rpc down")
+        client.bootstrap.return_value = ([], set(), {}, {})
 
-        def bootstrap(*_args, **_kwargs):
+        def readline() -> bytes:
             stop.set()
-            return [], set(), {}, {}
+            return b'data: {"type":"unknown","data":{}}\n\n'
 
-        client.bootstrap.side_effect = bootstrap
+        response = mock.MagicMock()
+        response.readline.side_effect = readline
+        client.request.return_value.__enter__.return_value = response
         with mock.patch.object(widget, "OpenCodeClient", return_value=client):
             worker = widget.EventWorker(
                 widget.ServiceEndpoint(self.server, "secret"), output, stop
             )
             worker.run()
 
-        events = [output.get_nowait() for _ in range(2)]
-        self.assertEqual([event[0] for event in events], ["tuis_error", "bootstrap"])
-        self.assertIsNone(events[0][2])
+        client.list_tuis.assert_not_called()
         client.bootstrap.assert_called_once_with()
+        client.request.assert_called_once_with("/api/event", timeout=65)
+        self.assertEqual([output.get_nowait()[0] for _ in range(output.qsize())], ["bootstrap"])
+
+    def test_start_worker_starts_one_event_and_one_poll_worker_per_endpoint(self) -> None:
+        endpoint = widget.ServiceEndpoint(self.server, "secret")
+        with (
+            mock.patch.object(widget, "EventWorker") as event_worker,
+            mock.patch.object(widget, "TuiPollWorker") as poll_worker,
+        ):
+            self.window._start_worker(endpoint)
+            self.window._start_worker(endpoint)
+
+        event_worker.assert_called_once_with(
+            endpoint, self.window.events, self.window.stop_event
+        )
+        poll_worker.assert_called_once_with(
+            endpoint, self.window.events, self.window.stop_event
+        )
+        event_worker.return_value.start.assert_called_once_with()
+        poll_worker.return_value.start.assert_called_once_with()
 
     def test_worker_uses_snapshot_without_touching_store_or_clients(self) -> None:
         snapshot = self._captured_snapshot(tui_id="tui_a", tui_pid=4242)
@@ -1261,6 +1503,41 @@ class NavigationThreadingTests(unittest.TestCase):
 
         processes.assert_not_called()
         activate.assert_called_once_with(77)
+        show.assert_called_once_with(widget.NAVIGATION_FAILURE_MESSAGE)
+
+    def test_apply_navigation_activation_exception_is_neutral(self) -> None:
+        snapshot = self._captured_snapshot()
+        with (
+            mock.patch.object(widget, "activate_window", side_effect=RuntimeError("secret-prompt-text")),
+            mock.patch.object(self.window, "_show_transient") as show,
+        ):
+            self.window._apply_navigation(snapshot, 4242, 99, "")
+
+        show.assert_called_once_with(widget.NAVIGATION_FAILURE_MESSAGE)
+        self.assertNotIn("secret-prompt-text", str(show.call_args))
+
+    def test_apply_navigation_false_activation_reports_failure(self) -> None:
+        snapshot = self._captured_snapshot()
+        with (
+            mock.patch.object(widget, "activate_window", return_value=False),
+            mock.patch.object(self.window, "_show_transient") as show,
+        ):
+            self.window._apply_navigation(snapshot, 4242, 99, "")
+
+        show.assert_called_once_with(widget.NAVIGATION_FAILURE_MESSAGE)
+
+    def test_drain_events_survives_activation_exception(self) -> None:
+        snapshot = self._captured_snapshot()
+        self.window.events.put(
+            ("navigation", self.server, (snapshot, 4242, 99, ""))
+        )
+        with (
+            mock.patch.object(widget, "activate_window", side_effect=RuntimeError("secret-prompt-text")),
+            mock.patch.object(self.window, "_show_transient") as show,
+            mock.patch.object(self.window, "_render"),
+        ):
+            self.window._drain_events()
+
         show.assert_called_once_with(widget.NAVIGATION_FAILURE_MESSAGE)
 
     def test_old_transient_timer_does_not_clear_new_message(self) -> None:

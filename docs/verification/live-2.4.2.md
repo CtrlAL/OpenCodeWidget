@@ -81,8 +81,9 @@ or headless automation run in this worktree.
 
 Static/automated evidence for the new behavior:
 
-- TUI-scoped open chats: `EventWorker` calls `listTuis()` and passes TUI current
-  session IDs as `root_ids`; `bootstrap()` loads the union of `active_ids` and
+- TUI-scoped open chats (Task 8 behavior; periodic polling now lives in a
+  separate `TuiPollWorker`): TUI current session IDs are passed as `root_ids`;
+  `bootstrap()` loads the union of `active_ids` and
   those `root_ids`; `visible_rows(tui_roots)` then limits top-level cards to
   live registrations. `visible_rows(None)` keeps legacy retention for older
   callers, while an explicitly empty iterable yields no cards. Roots with a
@@ -97,7 +98,7 @@ Static/automated evidence for the new behavior:
   visible), `test_visible_rows_distinguishes_explicit_empty_tuis_from_omitted`,
   `test_visible_rows_scopes_tui_root_to_its_server`,
   `test_tuis_error_keeps_known_roots_and_reports_reconnecting`, and
-  `test_worker_emits_tuis_error_when_list_tuis_fails`.
+  `test_event_worker_bootstraps_once_and_only_reads_sse`.
 - Drop-down and navigation: `SessionStore.active_descendants` plus
   `AuroraWindow.dropdown_rows` keep non-idle descendants and descendants open
   in a TUI. Covered by `test_card_expands_only_active_descendants` and
@@ -160,3 +161,55 @@ Static/automated evidence for the new behavior:
   temporary source, runs the real `Copy-Runtime` via PowerShell, and checks
   both byte payloads under `install/assets/sounds`. `Install-Widget.ps1` was
   not modified in this task.
+
+## Automated/headless verification for routing-state fix (2026-11-30)
+
+No new live manual check was performed for this task. The live exact-navigation
+evidence above is retained as historical evidence; everything below is static
+or headless automation in this worktree.
+
+- Python suite with headless Qt: 154 tests, all passing
+  (`$env:QT_QPA_PLATFORM="offscreen"; python -m unittest discover -s tests -p "test_*.py" -v`).
+  Six targeted RED/GREEN groups were run first: periodic polling, per-server
+  sticky status, server-scoped dropdown/card promotion, question timing/detail,
+  status priority, and neutral navigation failure.
+- Plugin suite: `npm test --prefix plugin` — 23 tests, all passing.
+- `python -m py_compile widget.py` and `git diff --check` — clean.
+- Periodic routing: `TuiPollWorker` owns `listTuis()` with its own
+  `OpenCodeClient`, `TUI_POLL_INTERVAL = 5.0`, and `stop_event.wait(interval)`;
+  `EventWorker` only calls `bootstrap()` once and reads SSE. `_start_worker`
+  starts one of each per endpoint, and `close()` stops both through the shared
+  `stop_event`. The routing signature includes TUI instance ID, PID, current
+  session ID, directory, and server URL; bootstrap is emitted on first success,
+  on change, and after error recovery. Covered by `TuiPollWorkerTests`,
+  `test_event_worker_bootstraps_once_and_only_reads_sse`, and
+  `test_start_worker_starts_one_event_and_one_poll_worker_per_endpoint`.
+- Sticky connection status is kept per server: a failure on one server no
+  longer clears another server's success, an empty TUI list reports
+  `Plugin not loaded in any TUI` only for that server, and
+  `Переподключение…` persists until that server recovers. Covered by
+  `test_tuis_error_is_sticky_only_until_that_server_recovers` and the existing
+  sticky/bootstrap tests.
+- Dropdown and card promotion match current TUI sessions by
+  `(server_url, session_id)`, with legacy empty-URL registrations kept as
+  compatibility fallbacks. Covered by
+  `test_dropdown_current_tui_child_is_scoped_to_its_server` and
+  `test_sync_rows_promotes_current_child_only_on_its_server`.
+- Question state records the oldest pending `question_started`, keeps it until
+  the last form is closed, ignores idle transitions, and shows
+  `ожидает ответа` plus a timer on parent and child rows without exposing
+  timing in `safe_snapshot()`. Covered by
+  `test_question_started_keeps_oldest_wait_until_last_form_is_closed`,
+  `test_idle_event_does_not_clear_a_pending_question`,
+  `test_safe_snapshot_does_not_expose_question_timing`,
+  `test_question_parent_card_shows_wait_text_and_question_timer`, and
+  `test_question_child_keeps_title_icon_and_timer`.
+- Status priority is `question`, `permission`, `retry`, `error`, `busy`, `idle`.
+  Covered by `test_status_priority_is_question_permission_retry_error_busy_idle`.
+- Navigation activation exceptions and `False` returns show only
+  `Точный переход недоступен`; the exception text never reaches the UI and
+  `_drain_events` keeps processing. Covered by
+  `test_apply_navigation_activation_exception_is_neutral`,
+  `test_apply_navigation_false_activation_reports_failure`, and
+  `test_drain_events_survives_activation_exception`.
+- No installer, WAV, or plugin contract changes were needed.

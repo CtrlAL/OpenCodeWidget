@@ -353,6 +353,58 @@ class SessionCardTests(QtTestCase):
         self.assertNotIn("3 TUI", card.detail_label.text())
         window.close()
 
+    def test_question_parent_card_shows_wait_text_and_question_timer(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        server = "http://127.0.0.1:28894"
+        now = time.time()
+        state = widget.SessionState(
+            server_url=server,
+            session_id="ses_question",
+            title="Worker",
+            directory="C:/p",
+            pending_questions={"form_1"},
+            question_started=now - 5,
+        )
+        row = widget.DisplayRow(state, 0)
+        card = widget.SessionCard(window, row)
+
+        card.update(row, now, 0)
+
+        self.assertEqual(card.detail_label.text(), "ожидает ответа")
+        self.assertEqual(card.timer_label.text(), widget.format_duration(5))
+
+        window.tui_roots = [
+            widget.TuiRegistration("tui_a", 10, "C:/p", "ses_question", server),
+            widget.TuiRegistration("tui_b", 11, "C:/p", "ses_question", server),
+        ]
+        card.update(row, now, 0)
+        self.assertEqual(card.detail_label.text(), "ожидает ответа · 2 TUI")
+        window.close()
+
+    def test_question_child_keeps_title_icon_and_timer(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        server = "http://127.0.0.1:28894"
+        now = time.time()
+        child = widget.DisplayRow(
+            widget.SessionState(
+                server_url=server,
+                session_id="ses_child",
+                title="Worker",
+                parent_id="ses_root",
+                pending_questions={"form_1"},
+                question_started=now - 7,
+            ),
+            1,
+        )
+        card = widget.SessionCard(window, self.make_row("ses_root"))
+        window.expanded_keys.add(card.key)
+
+        card.update_children([child])
+
+        self.assertEqual(card.child_timer_labels[0].text(), widget.format_duration(7))
+        self.assertIn("Worker", card.child_widgets[0].findChildren(QLabel)[0].text())
+        window.close()
+
     def test_update_children_reuses_widgets_when_signature_unchanged(self) -> None:
         window = widget.AuroraWindow(autostart=False)
         card = widget.SessionCard(window, self.make_row("ses_root"))
@@ -430,6 +482,53 @@ class AuroraWindowTests(QtTestCase):
         for label in window.findChildren(QLabel):
             self.assertNotIn("🔔", label.text())
             self.assertNotIn("🔕", label.text())
+        window.close()
+
+    def test_dropdown_current_tui_child_is_scoped_to_its_server(self) -> None:
+        server_a = "http://127.0.0.1:28894"
+        server_b = "http://127.0.0.1:28895"
+        sessions = [
+            {"id": "root", "title": "Root", "location": {"directory": "C:/p"}},
+            {"id": "child", "parentID": "root", "title": "Idle child"},
+        ]
+        window = widget.AuroraWindow(autostart=False)
+        for server in (server_a, server_b):
+            window.store.bootstrap(server, [dict(item) for item in sessions], set(), {}, {})
+        window.tui_roots = [
+            widget.TuiRegistration("tui_b", 20, "C:/p", "child", server_b)
+        ]
+
+        rows_a = window.dropdown_rows(window.store.get(server_a, "root"))
+        rows_b = window.dropdown_rows(window.store.get(server_b, "root"))
+
+        self.assertEqual([row.session_id for row in rows_a], [])
+        self.assertEqual([row.session_id for row in rows_b], ["child"])
+        window.close()
+
+    def test_sync_rows_promotes_current_child_only_on_its_server(self) -> None:
+        server_a = "http://127.0.0.1:28894"
+        server_b = "http://127.0.0.1:28895"
+        sessions = [
+            {"id": "root", "title": "Root", "location": {"directory": "C:/p"}},
+            {"id": "child", "parentID": "root", "title": "Idle child"},
+        ]
+        window = widget.AuroraWindow(autostart=False)
+        for server in (server_a, server_b):
+            window.store.bootstrap(server, [dict(item) for item in sessions], set(), {}, {})
+        window.tui_roots = [
+            widget.TuiRegistration("tui_b", 20, "C:/p", "child", server_b)
+        ]
+        rows = [
+            widget.DisplayRow(window.store.get(server_a, "root"), 0),
+            widget.DisplayRow(window.store.get(server_a, "child"), 1),
+            widget.DisplayRow(window.store.get(server_b, "root"), 0),
+            widget.DisplayRow(window.store.get(server_b, "child"), 1),
+        ]
+
+        window.sync_rows(rows)
+
+        self.assertNotIn((server_a, "child"), window.cards)
+        self.assertIn((server_b, "child"), window.cards)
         window.close()
 
     def test_card_expands_only_active_descendants(self) -> None:

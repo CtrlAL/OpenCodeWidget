@@ -82,6 +82,11 @@ CARD_HEIGHT = 52
 DROPDOWN_ROW_HEIGHT = 34
 NAVIGATION_SUCCESS_MESSAGE = "Точный переход выполнен"
 NAVIGATION_FAILURE_MESSAGE = "Точный переход недоступен"
+TUI_POLL_INTERVAL = 5.0
+QUESTION_WAIT_MESSAGE = "ожидает ответа"
+CONNECTION_RECONNECT_MESSAGE = "Переподключение…"
+NO_PLUGIN_MESSAGE = "Plugin not loaded in any TUI"
+NO_SERVICE_MESSAGE = "OpenCode service not found"
 STATUS_COLORS = {
     "busy": "#56d77a",
     "question": "#e7b955",
@@ -316,18 +321,19 @@ class SessionState:
     highlight_until: float = 0.0
     pending_permissions: set[str] = field(default_factory=set)
     pending_questions: set[str] = field(default_factory=set)
+    question_started: float | None = None
     tools: dict[str, tuple[str, float]] = field(default_factory=dict)
 
     @property
     def status(self) -> str:
         if self.pending_questions:
             return "question"
-        if self.error:
-            return "error"
         if self.pending_permissions:
             return "permission"
         if self.retrying:
             return "retry"
+        if self.error:
+            return "error"
         if self.active or self.tools:
             return "busy"
         return "idle"
@@ -532,6 +538,8 @@ class SessionStore:
             form_id = data.get("id")
             if data.get("kind") == "question" and form_id:
                 if str(form_id) not in state.pending_questions:
+                    if not state.pending_questions:
+                        state.question_started = now
                     state.pending_questions.add(str(form_id))
                     state.highlight_until = now + 2.0
                     signals.add("question")
@@ -540,6 +548,8 @@ class SessionStore:
             form_id = data.get("id")
             if form_id:
                 state.pending_questions.discard(str(form_id))
+                if not state.pending_questions:
+                    state.question_started = None
         return signals
 
     def _has_open_ancestor(self, state: SessionState, root_ids: set[str]) -> bool:
@@ -1219,6 +1229,68 @@ def activate_window(hwnd: int) -> bool:
             user32.AttachThreadInput(current_thread, target_thread, False)
 
 
+class TuiPollWorker(threading.Thread):
+    """Poll TUI routing metadata without owning the SSE event stream."""
+
+    def __init__(
+        self,
+        endpoint: ServiceEndpoint,
+        output: queue.Queue[tuple[str, str, Any]],
+        stop_event: threading.Event,
+        interval: float = TUI_POLL_INTERVAL,
+    ) -> None:
+        super().__init__(daemon=True, name=f"OpenCodeTuis-{endpoint.url}")
+        self.endpoint = endpoint
+        self.output = output
+        self.stop_event = stop_event
+        self.interval = interval
+        self._signature: tuple[tuple[str, int, str | None, str, str], ...] | None = None
+
+    @staticmethod
+    def _routing_signature(
+        tuis: Iterable[TuiRegistration],
+    ) -> tuple[tuple[str, int, str | None, str, str], ...]:
+        """Capture every field that can change navigation or root selection."""
+        return tuple(
+            sorted(
+                (
+                    (
+                        registration.tui_instance_id,
+                        registration.pid,
+                        registration.current_session_id,
+                        registration.directory,
+                        registration.server_url,
+                    )
+                    for registration in tuis
+                ),
+                key=lambda value: (value[4], value[1], value[0], value[2] or ""),
+            )
+        )
+
+    def run(self) -> None:
+        client = OpenCodeClient(self.endpoint)
+        while not self.stop_event.is_set():
+            try:
+                tuis = client.list_tuis()
+            except Exception:
+                # Keep the last known registrations; the next success re-bootstrap.
+                self._signature = None
+                self.output.put(("tuis_error", self.endpoint.url, None))
+            else:
+                signature = self._routing_signature(tuis)
+                self.output.put(("tuis", self.endpoint.url, tuis))
+                changed = self._signature is None or signature != self._signature
+                self._signature = signature
+                if changed:
+                    snapshot = client.bootstrap(
+                        root_ids=[
+                            tui.current_session_id for tui in tuis if tui.current_session_id
+                        ]
+                    )
+                    self.output.put(("bootstrap", self.endpoint.url, snapshot))
+            self.stop_event.wait(self.interval)
+
+
 class EventWorker(threading.Thread):
     def __init__(
         self,
@@ -1236,20 +1308,7 @@ class EventWorker(threading.Thread):
         delay = 1
         while not self.stop_event.is_set():
             try:
-                try:
-                    tuis = client.list_tuis()
-                except Exception:
-                    self.output.put(("tuis_error", self.endpoint.url, None))
-                    snapshot = client.bootstrap()
-                else:
-                    self.output.put(("tuis", self.endpoint.url, tuis))
-                    snapshot = client.bootstrap(
-                        root_ids=[
-                            tui.current_session_id
-                            for tui in tuis
-                            if tui.current_session_id
-                        ]
-                    )
+                snapshot = client.bootstrap()
                 self.output.put(("bootstrap", self.endpoint.url, snapshot))
                 with client.request("/api/event", timeout=65) as response:
                     delay = 1
@@ -1645,6 +1704,8 @@ class SessionCard(QFrame):
     @staticmethod
     def _timer_text(state: SessionState, now: float | None = None) -> str:
         now = time.time() if now is None else now
+        if state.status == "question" and state.question_started:
+            return format_duration(now - state.question_started)
         if state.status in {"busy", "permission", "retry"} and state.run_started:
             return format_duration(now - state.run_started)
         return ""
@@ -1745,10 +1806,15 @@ class SessionCard(QFrame):
 
         project = Path(state.directory).name if state.directory else "OpenCode"
         primary = state.title if row.depth else project
-        secondary = state.tool_name or (
-            "permission required"
-            if state.status == "permission"
-            else state.title if not row.depth and state.title != project else state.status
+        secondary = (
+            QUESTION_WAIT_MESSAGE
+            if state.status == "question"
+            else state.tool_name
+            or (
+                "permission required"
+                if state.status == "permission"
+                else state.title if not row.depth and state.title != project else state.status
+            )
         )
         live_count = sum(
             1
@@ -1811,6 +1877,7 @@ class AuroraWindow(QWidget):
         self.events: queue.Queue[tuple[str, str, Any]] = queue.Queue()
         self.stop_event = threading.Event()
         self.workers: dict[str, EventWorker] = {}
+        self.poll_workers: dict[str, TuiPollWorker] = {}
         self.clients: dict[str, OpenCodeClient] = {}
         self.transient_message = ""
         self._transient_token = ""
@@ -1828,7 +1895,7 @@ class AuroraWindow(QWidget):
         self.hover_key: tuple[str, str] | None = None
         self.positioned = False
         self.connection_message = "Discovering OpenCode…"
-        self.connection_sticky: str = ""
+        self.connection_sticky: dict[str, str] = {}
         self.cards: dict[tuple[str, str], SessionCard] = {}
         self.card_order: tuple[tuple[str, str], ...] = ()
         self.expanded_keys: set[tuple[str, str]] = set()
@@ -1925,6 +1992,10 @@ class AuroraWindow(QWidget):
             registration.current_session_id
             for registration in self.tui_roots
             if registration.current_session_id
+            and (
+                not registration.server_url
+                or registration.server_url == state.server_url
+            )
         }
         return self.store.active_descendants(state, current_ids)
 
@@ -2032,8 +2103,26 @@ class AuroraWindow(QWidget):
             return
         self.clients[endpoint.url] = OpenCodeClient(endpoint)
         worker = EventWorker(endpoint, self.events, self.stop_event)
+        poll_worker = TuiPollWorker(endpoint, self.events, self.stop_event)
         self.workers[endpoint.url] = worker
+        self.poll_workers[endpoint.url] = poll_worker
         worker.start()
+        poll_worker.start()
+
+    def _refresh_connection_message(self) -> None:
+        """Resolve sticky statuses per server instead of overwriting them."""
+        sticky = self.connection_sticky.get("", "")
+        if not sticky:
+            messages = [
+                message
+                for server_url, message in self.connection_sticky.items()
+                if server_url and message
+            ]
+            if CONNECTION_RECONNECT_MESSAGE in messages:
+                sticky = CONNECTION_RECONNECT_MESSAGE
+            else:
+                sticky = next((message for message in messages if message), "")
+        self.connection_message = sticky
 
     def _drain_events(self) -> None:
         try:
@@ -2042,12 +2131,12 @@ class AuroraWindow(QWidget):
                 if kind == "services":
                     endpoints = payload
                     if not endpoints:
-                        self.connection_sticky = "OpenCode service not found"
+                        self.connection_sticky[""] = NO_SERVICE_MESSAGE
                     else:
-                        self.connection_sticky = ""
+                        self.connection_sticky[""] = ""
                         for endpoint in endpoints:
                             self._start_worker(endpoint)
-                    self.connection_message = self.connection_sticky
+                    self._refresh_connection_message()
                 elif kind == "tuis":
                     incoming = list(payload)
                     self.tui_roots = [
@@ -2056,19 +2145,24 @@ class AuroraWindow(QWidget):
                         if registration.server_url
                         and registration.server_url != server_url
                     ] + incoming
-                    self.connection_sticky = (
-                        "" if self.tui_roots else "Plugin not loaded in any TUI"
+                    has_server_tuis = any(
+                        not registration.server_url
+                        or registration.server_url == server_url
+                        for registration in self.tui_roots
                     )
-                    self.connection_message = self.connection_sticky
+                    self.connection_sticky[server_url] = (
+                        "" if has_server_tuis else NO_PLUGIN_MESSAGE
+                    )
+                    self._refresh_connection_message()
                 elif kind == "tuis_error":
-                    self.connection_sticky = "Переподключение…"
-                    self.connection_message = self.connection_sticky
+                    self.connection_sticky[server_url] = CONNECTION_RECONNECT_MESSAGE
+                    self._refresh_connection_message()
                 elif kind == "bootstrap":
                     sessions, active_ids, messages, permissions = payload
                     self.store.bootstrap(
                         server_url, sessions, active_ids, messages, permissions
                     )
-                    self.connection_message = self.connection_sticky
+                    self._refresh_connection_message()
                 elif kind == "event":
                     signals = self.store.apply_event(server_url, payload)
                     if signals:
@@ -2095,7 +2189,7 @@ class AuroraWindow(QWidget):
                     snapshot, tui_pid, hwnd, message = payload
                     self._apply_navigation(snapshot, tui_pid, hwnd, message)
                 elif kind == "connection" and not self.store.visible_rows():
-                    self.connection_message = "Переподключение…"
+                    self.connection_message = CONNECTION_RECONNECT_MESSAGE
         except queue.Empty:
             pass
         self._render()
@@ -2115,13 +2209,22 @@ class AuroraWindow(QWidget):
         rows_by_key = {
             (row.state.server_url, row.session_id): row for row in rows
         }
-        current_ids = {
-            registration.current_session_id
+        current_keys = {
+            (registration.server_url, registration.current_session_id)
             for registration in self.tui_roots
             if registration.current_session_id
         }
+        legacy_current_ids = {
+            registration.current_session_id
+            for registration in self.tui_roots
+            if registration.current_session_id and not registration.server_url
+        }
         card_rows = [
-            row for row in rows if row.depth == 0 or row.session_id in current_ids
+            row
+            for row in rows
+            if row.depth == 0
+            or (row.state.server_url, row.session_id) in current_keys
+            or row.session_id in legacy_current_ids
         ]
         card_keys = {
             (row.state.server_url, row.session_id) for row in card_rows
@@ -2380,10 +2483,15 @@ class AuroraWindow(QWidget):
         hwnd: int,
         message: str,
     ) -> None:
+        activated = True
         if hwnd:
-            activate_window(hwnd)
+            try:
+                activated = bool(activate_window(hwnd))
+            except Exception:
+                activated = False
+        success = not message and activated
         self._show_transient(
-            NAVIGATION_SUCCESS_MESSAGE if not message else NAVIGATION_FAILURE_MESSAGE
+            NAVIGATION_SUCCESS_MESSAGE if success else NAVIGATION_FAILURE_MESSAGE
         )
 
     def _show_transient(self, message: str) -> None:
