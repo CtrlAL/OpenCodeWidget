@@ -164,9 +164,8 @@ Static/automated evidence for the new behavior:
 
 ## Automated/headless verification for routing-state fixes (2026-11-30)
 
-No new live manual check was performed for this task. The live exact-navigation
-evidence above is retained as historical evidence; everything below is static
-or headless automation in this worktree.
+The automated evidence below was collected before the final live sign-off.
+The privacy-safe final live results are recorded after this section.
 
 - Python suite with headless Qt: 163 tests, all passing
   (`$env:QT_QPA_PLATFORM="offscreen"; python -m unittest discover -s tests -p "test_*.py" -v`).
@@ -258,3 +257,23 @@ or headless automation in this worktree.
   `test_apply_navigation_false_activation_reports_failure`, and
   `test_drain_events_survives_activation_exception`.
 - No installer, WAV, or plugin contract changes were needed.
+
+## Final live sign-off (2026-11-30)
+
+The final check used the worktree widget with the installed private virtual
+environment against OpenCode 2.4.3. The service exposed two live registered
+TUIs. No session IDs, TUI IDs, PIDs, paths, prompts, answers, tool payloads,
+credentials, or environment values were recorded.
+
+- After the first routing poll completed, a real `form.created` question showed
+  the yellow `?`, the `ожидает ответа` label, and a running timer on the current
+  chat. `question.wav` played while the OpenCode window retained focus.
+- One registered TUI was switched to an existing child session through
+  `selectSession`. The RPC acknowledged the request; bounded route verification
+  confirmed the exact child session and an unchanged terminal PID.
+- The same TUI was then restored to its original session. The restore RPC was
+  acknowledged, bounded verification confirmed the exact original route, and
+  the terminal PID remained unchanged.
+
+This completes the live question, sound, and exact-navigation checks required by
+the approved design while retaining only boolean verification outcomes.
