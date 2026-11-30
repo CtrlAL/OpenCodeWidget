@@ -248,8 +248,29 @@ class SessionCardTests(QtTestCase):
         self.assertEqual(card.height(), widget.CARD_HEIGHT)
         window.close()
 
+    def test_card_body_click_passes_own_tui_id_and_pid(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        window.tui_roots = [
+            widget.TuiRegistration("tui_b", 20, r"F:\Projects\Alpha", "ses_root"),
+            widget.TuiRegistration("tui_a", 10, r"F:\Projects\Alpha", "ses_root"),
+        ]
+        row = self.make_row("ses_root")
+        card = widget.SessionCard(window, row)
+
+        with mock.patch.object(window, "focus_session") as focus:
+            window.eventFilter(card.name_label, self.mouse_release())
+            focus.assert_called_once_with(
+                row.state, tui_id="tui_a", tui_pid=10
+            )
+
+        window.close()
+
     def test_child_row_click_targets_child_session(self) -> None:
         window = widget.AuroraWindow(autostart=False)
+        window.tui_roots = [
+            widget.TuiRegistration("tui_child", 10, r"F:\Projects\Alpha", "ses_child"),
+            widget.TuiRegistration("tui_parent", 42, r"F:\Projects\Alpha", "ses_root"),
+        ]
         card = widget.SessionCard(window, self.make_row("ses_root"))
         child = self.make_row("ses_child", depth=1)
         child.state.parent_id = "ses_root"
@@ -265,10 +286,32 @@ class SessionCardTests(QtTestCase):
         )
         with mock.patch.object(window, "focus_session") as focus:
             window.eventFilter(child_widget, self.mouse_release())
-            focus.assert_called_once()
-            self.assertIs(focus.call_args.args[0], child.state)
+            focus.assert_called_once_with(
+                child.state, tui_id="tui_parent", tui_pid=42
+            )
         window.eventFilter(child_widget, QEvent(QEvent.HoverEnter))
         self.assertEqual(window.hover_key, card.key)
+        window.close()
+
+    def test_tui_count_suffix_appears_only_for_multiple_registrations(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        row = self.make_row("ses_root")
+        window.tui_roots = [
+            widget.TuiRegistration("tui_a", 10, r"F:\Projects\Alpha", "ses_root")
+        ]
+        card = widget.SessionCard(window, row)
+        self.assertNotIn("TUI", card.detail_label.text())
+
+        window.tui_roots.append(
+            widget.TuiRegistration("tui_b", 11, r"F:\Projects\Alpha", "ses_root")
+        )
+        card.update(row, time.time(), 0)
+
+        detail = card.detail_label.text()
+        self.assertIn("· 2 TUI", detail)
+        self.assertNotIn("tui_a", detail)
+        self.assertNotIn("tui_b", detail)
+        self.assertNotIn("Alpha", detail)
         window.close()
 
     def test_update_children_reuses_widgets_when_signature_unchanged(self) -> None:

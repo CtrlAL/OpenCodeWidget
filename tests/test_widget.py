@@ -1,5 +1,7 @@
 import base64
+import contextlib
 import dataclasses
+import io
 import json
 import os
 import time
@@ -472,6 +474,39 @@ class SessionStoreTests(unittest.TestCase):
         self.store.apply_event("http://127.0.0.1:1", replied("form_2"))
         self.assertEqual(state.pending_questions, set())
 
+    def test_safe_snapshot_reports_question_and_tui_count_without_routing_details(self):
+        self.store.bootstrap(
+            self.server, [self.session], {"ses_root"}, {}, {}
+        )
+        self.store.apply_event(
+            self.server,
+            {
+                "type": "form.created",
+                "data": {"id": "form_secret", "sessionID": "ses_root", "kind": "question"},
+            },
+        )
+        registrations = [
+            widget.TuiRegistration("tui_secret_a", 4141, r"F:\Private\Alpha", "ses_root"),
+            widget.TuiRegistration("tui_secret_b", 5151, r"F:\Private\Alpha", "ses_root"),
+            widget.TuiRegistration("tui_other", 6161, r"F:\Private\Alpha", "ses_other"),
+        ]
+
+        rows = self.store.safe_snapshot(registrations)
+
+        self.assertEqual(len(rows), 1)
+        self.assertIs(rows[0]["question"], True)
+        self.assertEqual(rows[0]["tui_count"], 2)
+        text = json.dumps(rows)
+        for secret in (
+            "tui_secret_a",
+            "tui_secret_b",
+            "4141",
+            "5151",
+            r"F:\Private\Alpha",
+            "form_secret",
+        ):
+            self.assertNotIn(secret, text)
+
     def test_idle_while_question_pending_still_emits_completed(self):
         busy = {
             "type": "session.status",
@@ -703,6 +738,45 @@ class NavigationTests(unittest.TestCase):
         self.assertIsNone(choice.registration)
 
 
+class DumpStateTests(unittest.TestCase):
+    def test_dump_state_uses_fresh_tuis_and_suppresses_rpc_errors(self) -> None:
+        server = "http://127.0.0.1:28894"
+        endpoint = widget.ServiceEndpoint(server, "secret")
+        session = {
+            "id": "ses_root",
+            "title": "Root session",
+            "location": {"directory": r"F:\Private\Alpha"},
+        }
+        client = mock.Mock()
+        client.bootstrap.return_value = ([session], {"ses_root"}, {}, {})
+        client.list_tuis.return_value = [
+            widget.TuiRegistration("tui_secret", 4242, r"F:\Private\Alpha", "ses_root")
+        ]
+        stdout = io.StringIO()
+        with (
+            mock.patch.object(widget, "discover_services", return_value=[endpoint]),
+            mock.patch.object(widget, "OpenCodeClient", return_value=client),
+            contextlib.redirect_stdout(stdout),
+        ):
+            self.assertEqual(widget.dump_state(seconds=0), 0)
+        rows = json.loads(stdout.getvalue())
+        self.assertEqual(len(rows), 1)
+        self.assertIs(rows[0]["question"], False)
+        self.assertEqual(rows[0]["tui_count"], 1)
+        self.assertNotIn("tui_secret", stdout.getvalue())
+        self.assertNotIn(r"F:\Private\Alpha", stdout.getvalue())
+
+        client.list_tuis.side_effect = widget.RpcError("unavailable")
+        stdout = io.StringIO()
+        with (
+            mock.patch.object(widget, "discover_services", return_value=[endpoint]),
+            mock.patch.object(widget, "OpenCodeClient", return_value=client),
+            contextlib.redirect_stdout(stdout),
+        ):
+            self.assertEqual(widget.dump_state(seconds=0), 0)
+        self.assertEqual(json.loads(stdout.getvalue())[0]["tui_count"], 0)
+
+
 class NavigationThreadingTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -737,7 +811,9 @@ class NavigationThreadingTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.window.close()
 
-    def _captured_snapshot(self) -> object:
+    def _captured_snapshot(
+        self, *, tui_id: str | None = None, tui_pid: int | None = None
+    ) -> object:
         captured = []
 
         class FakeThread:
@@ -748,7 +824,9 @@ class NavigationThreadingTests(unittest.TestCase):
                 return None
 
         with mock.patch.object(widget.threading, "Thread", FakeThread):
-            self.window.focus_session(self.child)
+            self.window.focus_session(
+                self.child, tui_id=tui_id, tui_pid=tui_pid
+            )
         self.assertEqual(len(captured), 1)
         target, args, daemon = captured[0]
         self.assertIs(target.__func__, widget.AuroraWindow._navigate_to_session)
@@ -778,6 +856,33 @@ class NavigationThreadingTests(unittest.TestCase):
         with self.assertRaises(dataclasses.FrozenInstanceError):
             snapshot.request_id = "req_override"
 
+    def test_snapshot_uses_explicit_tui_id_from_clicked_card(self) -> None:
+        snapshot = self._captured_snapshot(tui_id="tui_exact", tui_pid=4242)
+        self.assertEqual(snapshot.tui_instance_id, "tui_exact")
+        self.assertEqual(snapshot.tui_pid, 4242)
+
+    def test_focus_session_derives_unique_tui_and_pid_from_roots(self) -> None:
+        self.window.tui_roots = [
+            widget.TuiRegistration("tui_other", 10, r"F:\Projects\Alpha", "ses_root"),
+            widget.TuiRegistration("tui_exact", 77, r"F:\Projects\Alpha", "ses_child"),
+        ]
+
+        snapshot = self._captured_snapshot()
+
+        self.assertEqual(snapshot.tui_instance_id, "tui_exact")
+        self.assertEqual(snapshot.tui_pid, 77)
+
+    def test_focus_session_ignores_ambiguous_tui_roots(self) -> None:
+        self.window.tui_roots = [
+            widget.TuiRegistration("tui_a", 10, r"F:\Projects\Alpha", "ses_child"),
+            widget.TuiRegistration("tui_b", 11, r"F:\Projects\Alpha", "ses_child"),
+        ]
+
+        snapshot = self._captured_snapshot()
+
+        self.assertEqual(snapshot.tui_instance_id, "")
+        self.assertIsNone(snapshot.tui_pid)
+
     def test_rapid_focus_sessions_get_distinct_uuid_request_ids(self) -> None:
         ids = [self._captured_snapshot().request_id for _ in range(25)]
         self.assertEqual(len(set(ids)), len(ids))
@@ -793,7 +898,7 @@ class NavigationThreadingTests(unittest.TestCase):
         with mock.patch.object(self.window, "_render"):
             self.window._drain_events()
         self.assertEqual(self.window.tui_roots, known)
-        self.assertEqual(self.window.connection_message, "Reconnecting…")
+        self.assertEqual(self.window.connection_message, "Переподключение…")
 
     def test_tuis_error_then_bootstrap_keeps_reconnecting_message(self) -> None:
         known = [
@@ -804,7 +909,7 @@ class NavigationThreadingTests(unittest.TestCase):
         self.window.events.put(("bootstrap", self.server, ([], set(), {}, {})))
         with mock.patch.object(self.window, "_render"):
             self.window._drain_events()
-        self.assertEqual(self.window.connection_message, "Reconnecting…")
+        self.assertEqual(self.window.connection_message, "Переподключение…")
         self.assertEqual(self.window.tui_roots, known)
 
     def test_empty_tuis_then_bootstrap_keeps_plugin_message(self) -> None:
@@ -820,7 +925,7 @@ class NavigationThreadingTests(unittest.TestCase):
         tuis = [
             widget.TuiRegistration("tui_a", 10, r"F:\Projects\Alpha", "ses_child")
         ]
-        self.window.connection_message = "Reconnecting…"
+        self.window.connection_message = "Переподключение…"
         self.window.events.put(("tuis", self.server, tuis))
         self.window.events.put(("bootstrap", self.server, ([], set(), {}, {})))
         with mock.patch.object(self.window, "_render"):
@@ -853,10 +958,11 @@ class NavigationThreadingTests(unittest.TestCase):
         client.bootstrap.assert_called_once_with()
 
     def test_worker_uses_snapshot_without_touching_store_or_clients(self) -> None:
-        snapshot = self._captured_snapshot()
+        snapshot = self._captured_snapshot(tui_id="tui_a", tui_pid=4242)
         client = mock.Mock()
         client.list_tuis.return_value = [
-            widget.TuiRegistration("tui_a", 4242, r"F:\Projects\Alpha", "ses_root")
+            widget.TuiRegistration("tui_other", 11, r"F:\Projects\Alpha", "ses_root"),
+            widget.TuiRegistration("tui_a", 4242, r"F:\Projects\Alpha", "ses_root"),
         ]
         snapshot = dataclasses.replace(snapshot, client=client)
 
@@ -886,6 +992,87 @@ class NavigationThreadingTests(unittest.TestCase):
             self.window.events.get_nowait(),
             ("navigation", self.server, (snapshot, 4242, 99, "")),
         )
+
+    def test_worker_skips_select_session_when_selected_tui_already_shows_target(self) -> None:
+        snapshot = self._captured_snapshot(tui_id="tui_a", tui_pid=4242)
+        client = mock.Mock()
+        client.list_tuis.return_value = [
+            widget.TuiRegistration("tui_a", 5151, r"F:\Projects\Alpha", "ses_child")
+        ]
+        snapshot = dataclasses.replace(snapshot, client=client)
+        processes = [
+            widget.ProcessInfo(5151, 30, "opencode.exe", ""),
+            widget.ProcessInfo(30, 1, "WindowsTerminal.exe", ""),
+        ]
+        windows = [widget.WindowInfo(99, 30, "Alpha - Windows Terminal")]
+        with (
+            mock.patch.object(widget, "list_processes", return_value=processes),
+            mock.patch.object(widget, "list_windows", return_value=windows),
+            mock.patch.object(widget, "resolve_terminal_window") as resolve,
+        ):
+            self.window._navigate_to_session(snapshot)
+
+        client.select_session.assert_not_called()
+        resolve.assert_not_called()
+        self.assertEqual(
+            self.window.events.get_nowait(),
+            ("navigation", self.server, (snapshot, 5151, 99, "")),
+        )
+
+    def test_worker_falls_back_with_last_known_pid_when_selected_tui_disappeared(self) -> None:
+        snapshot = self._captured_snapshot(tui_id="tui_a", tui_pid=4242)
+        client = mock.Mock()
+        client.list_tuis.return_value = [
+            widget.TuiRegistration("tui_other", 99, r"F:\Projects\Alpha", "ses_root")
+        ]
+        snapshot = dataclasses.replace(snapshot, client=client)
+        fallback = widget.WindowInfo(77, 30, "Alpha - Windows Terminal")
+        with (
+            mock.patch.object(widget, "list_processes", return_value=[]),
+            mock.patch.object(widget, "list_windows", return_value=[]),
+            mock.patch.object(
+                widget, "choose_terminal_window", return_value=fallback
+            ) as choose,
+            mock.patch.object(widget, "resolve_terminal_window") as resolve,
+        ):
+            self.window._navigate_to_session(snapshot)
+
+        client.select_session.assert_not_called()
+        choose.assert_called_once()
+        self.assertEqual(choose.call_args.args[2], 4242)
+        resolve.assert_not_called()
+        _, _, payload = self.window.events.get_nowait()
+        _, tui_pid, hwnd, message = payload
+        self.assertEqual(tui_pid, 4242)
+        self.assertEqual(hwnd, 77)
+        self.assertTrue(message.startswith("Exact switch unavailable"))
+        for secret in ("tui_a", "tui_other", "Alpha", r"F:\Projects\Alpha", "4242"):
+            self.assertNotIn(secret, message)
+
+        with (
+            mock.patch.object(widget, "activate_window") as activate,
+            mock.patch.object(self.window, "_show_transient") as show,
+        ):
+            self.window._apply_navigation(*payload)
+        activate.assert_called_once_with(77)
+        show.assert_called_once()
+        self.assertNotEqual(show.call_args.args[0], "Switched to exact session")
+
+    def test_worker_rejects_empty_tui_id_without_false_success(self) -> None:
+        snapshot = self._captured_snapshot(tui_id="", tui_pid=None)
+        client = mock.Mock()
+        client.list_tuis.return_value = [
+            widget.TuiRegistration("tui_a", 4242, r"F:\Projects\Alpha", "ses_root")
+        ]
+        snapshot = dataclasses.replace(snapshot, client=client)
+        with mock.patch.object(widget, "resolve_terminal_window", return_value=None):
+            self.window._navigate_to_session(snapshot)
+
+        client.select_session.assert_not_called()
+        _, _, payload = self.window.events.get_nowait()
+        _, tui_pid, _, message = payload
+        self.assertIsNone(tui_pid)
+        self.assertTrue(message.startswith("Exact switch unavailable"))
 
     def test_worker_falls_back_when_exact_switch_unavailable(self) -> None:
         snapshot = self._captured_snapshot()
@@ -931,7 +1118,8 @@ class NavigationThreadingTests(unittest.TestCase):
             mock.patch.object(widget, "activate_window") as activate,
             mock.patch.object(self.window, "_show_transient") as show,
         ):
-            self.window._apply_navigation(snapshot, None, 77, message)
+            # A last-known PID must not be mistaken for a successful exact switch.
+            self.window._apply_navigation(snapshot, 4242, 77, message)
 
         processes.assert_not_called()
         resolve.assert_not_called()

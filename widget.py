@@ -638,7 +638,10 @@ class SessionStore:
             add(root, 0)
         return rows
 
-    def safe_snapshot(self) -> list[dict[str, Any]]:
+    def safe_snapshot(
+        self, tuis: Iterable[TuiRegistration] = ()
+    ) -> list[dict[str, Any]]:
+        registrations = list(tuis)
         result = []
         for row in self.visible_rows():
             state = row.state
@@ -650,6 +653,12 @@ class SessionStore:
                     "status": state.status,
                     "tool": state.tool_name,
                     "parent": state.parent_id,
+                    "question": bool(state.pending_questions),
+                    "tui_count": sum(
+                        1
+                        for registration in registrations
+                        if registration.current_session_id == state.session_id
+                    ),
                 }
             )
         return result
@@ -691,6 +700,8 @@ class NavigationSnapshot:
     root_directory: str
     title: str
     request_id: str
+    tui_instance_id: str
+    tui_pid: int | None = None
 
 
 class RpcError(RuntimeError):
@@ -1721,6 +1732,13 @@ class SessionCard(QFrame):
             if state.status == "permission"
             else state.title if not row.depth and state.title != project else state.status
         )
+        live_count = sum(
+            1
+            for registration in self.app.tui_roots
+            if registration.current_session_id == state.session_id
+        )
+        if live_count > 1:
+            secondary = f"{secondary} · {live_count} TUI"
         self.name_label.setText(primary)
         self.detail_label.setText(secondary)
         self.detail_label.setStyleSheet(f"QLabel {{ color: {AURORA_MUTED}; }}")
@@ -1878,6 +1896,41 @@ class AuroraWindow(QWidget):
         }
         return self.store.active_descendants(state, current_ids)
 
+    @staticmethod
+    def _select_clicked_registration(
+        registrations: Iterable[TuiRegistration], target_session_id: str
+    ) -> TuiRegistration | None:
+        """Choose the clicked card's terminal deterministically, without guessing."""
+
+        candidates = list(registrations)
+        if not candidates:
+            return None
+        not_showing_target = [
+            registration
+            for registration in candidates
+            if registration.current_session_id != target_session_id
+        ]
+        return min(
+            not_showing_target or candidates,
+            key=lambda registration: (registration.pid, registration.tui_instance_id),
+        )
+
+    def _clicked_tui(self, card: CardTarget) -> TuiRegistration | None:
+        if isinstance(card, SessionChildCard):
+            registration_session_id = card.parent_key[1]
+            target_session_id = card.row.state.session_id
+        else:
+            registration_session_id = card.key[1]
+            target_session_id = registration_session_id
+        return self._select_clicked_registration(
+            (
+                registration
+                for registration in self.tui_roots
+                if registration.current_session_id == registration_session_id
+            ),
+            target_session_id,
+        )
+
     def eventFilter(self, obj: QWidget, event: QEvent) -> bool:  # type: ignore[override]
         kind = event.type()
         if obj in self.button_targets:
@@ -1910,7 +1963,12 @@ class AuroraWindow(QWidget):
             return True
         if kind == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton:
             if card is not None and not self.drag.dragged:
-                self.focus_session(card.row.state)
+                selected = self._clicked_tui(card)
+                self.focus_session(
+                    card.row.state,
+                    tui_id=selected.tui_instance_id if selected else "",
+                    tui_pid=selected.pid if selected else None,
+                )
             return True
         return super().eventFilter(obj, event)
 
@@ -1956,7 +2014,7 @@ class AuroraWindow(QWidget):
                     )
                     self.connection_message = self.connection_sticky
                 elif kind == "tuis_error":
-                    self.connection_sticky = "Reconnecting…"
+                    self.connection_sticky = "Переподключение…"
                     self.connection_message = self.connection_sticky
                 elif kind == "bootstrap":
                     sessions, active_ids, messages, permissions = payload
@@ -1972,7 +2030,7 @@ class AuroraWindow(QWidget):
                     snapshot, tui_pid, hwnd, message = payload
                     self._apply_navigation(snapshot, tui_pid, hwnd, message)
                 elif kind == "connection" and not self.store.visible_rows():
-                    self.connection_message = "Reconnecting…"
+                    self.connection_message = "Переподключение…"
         except queue.Empty:
             pass
         self._render()
@@ -2117,7 +2175,22 @@ class AuroraWindow(QWidget):
         if card:
             card.update(card.row, time.time(), 0)
 
-    def focus_session(self, state: SessionState) -> None:
+    def focus_session(
+        self,
+        state: SessionState,
+        *,
+        tui_id: str | None = None,
+        tui_pid: int | None = None,
+    ) -> None:
+        if tui_id is None:
+            matches = [
+                registration
+                for registration in self.tui_roots
+                if registration.current_session_id == state.session_id
+            ]
+            match = matches[0] if len(matches) == 1 else None
+            tui_id = match.tui_instance_id if match else ""
+            tui_pid = match.pid if match else None
         root = self._root_session(state)
         snapshot = NavigationSnapshot(
             client=self.clients.get(state.server_url),
@@ -2128,6 +2201,8 @@ class AuroraWindow(QWidget):
             root_directory=root.directory,
             title=state.title,
             request_id=uuid.uuid4().hex,
+            tui_instance_id=tui_id,
+            tui_pid=tui_pid,
         )
         threading.Thread(
             target=self._navigate_to_session, args=(snapshot,), daemon=True
@@ -2144,11 +2219,19 @@ class AuroraWindow(QWidget):
             root = parent
         return root
 
+    @staticmethod
+    def _focus_window(snapshot: NavigationSnapshot, tui_pid: int | None) -> int:
+        window = None
+        if tui_pid is not None:
+            window = choose_terminal_window(list_processes(), list_windows(), tui_pid)
+        if window is None:
+            window = resolve_terminal_window(snapshot.directory, snapshot.title)
+        return window.hwnd if window else 0
+
     def _queue_navigation(
         self, snapshot: NavigationSnapshot, tui_pid: int | None, message: str
     ) -> None:
-        window = resolve_terminal_window(snapshot.directory, snapshot.title)
-        hwnd = window.hwnd if window else 0
+        hwnd = self._focus_window(snapshot, tui_pid)
         self.events.put(
             ("navigation", snapshot.server_url, (snapshot, tui_pid, hwnd, message))
         )
@@ -2157,56 +2240,59 @@ class AuroraWindow(QWidget):
         client = snapshot.client
         if client is None:
             self._queue_navigation(
-                snapshot, None, "Exact switch unavailable: service client missing"
+                snapshot,
+                snapshot.tui_pid,
+                "Exact switch unavailable: service client missing",
             )
             return
         try:
             registrations = client.list_tuis()
         except RpcError:
             self._queue_navigation(
-                snapshot, None, "Exact switch unavailable: plugin not loaded"
+                snapshot,
+                snapshot.tui_pid,
+                "Exact switch unavailable: plugin not loaded",
             )
             return
-
-        choice = choose_tui_registration(
-            registrations,
-            directory=snapshot.directory or snapshot.root_directory,
-            root_session_id=snapshot.root_session_id,
-            session_id=snapshot.session_id,
-        )
-        if choice.registration is None:
-            message = (
-                "Exact switch unavailable: multiple TUIs match; not switching"
-                if choice.reason == "ambiguous"
-                else "Exact switch unavailable: no registered TUI for this project"
-            )
-            self._queue_navigation(snapshot, None, message)
-            return
-
-        try:
-            client.select_session(
-                choice.registration.tui_instance_id,
-                snapshot.session_id,
-                snapshot.request_id,
-            )
-        except RpcError as error:
+        if not snapshot.tui_instance_id:
             self._queue_navigation(
-                snapshot, None, f"Exact switch unavailable: {error.kind}"
+                snapshot,
+                snapshot.tui_pid,
+                "Exact switch unavailable: no TUI selected from this card",
             )
             return
-        window = choose_terminal_window(
-            list_processes(), list_windows(), choice.registration.pid
-        )
-        if window is None:
-            window = resolve_terminal_window(snapshot.directory, snapshot.title)
-        hwnd = window.hwnd if window else 0
-        self.events.put(
+
+        registration = next(
             (
-                "navigation",
-                snapshot.server_url,
-                (snapshot, choice.registration.pid, hwnd, ""),
-            )
+                item
+                for item in registrations
+                if item.tui_instance_id == snapshot.tui_instance_id
+            ),
+            None,
         )
+        if registration is None:
+            self._queue_navigation(
+                snapshot,
+                snapshot.tui_pid,
+                "Exact switch unavailable: selected TUI is no longer registered",
+            )
+            return
+
+        if registration.current_session_id != snapshot.session_id:
+            try:
+                client.select_session(
+                    registration.tui_instance_id,
+                    snapshot.session_id,
+                    snapshot.request_id,
+                )
+            except RpcError as error:
+                self._queue_navigation(
+                    snapshot,
+                    snapshot.tui_pid,
+                    f"Exact switch unavailable: {error.kind}",
+                )
+                return
+        self._queue_navigation(snapshot, registration.pid, "")
 
     def _apply_navigation(
         self,
@@ -2221,7 +2307,7 @@ class AuroraWindow(QWidget):
             message or "Exact switch unavailable; terminal not uniquely identified"
         )
         self._show_transient(
-            "Switched to exact session" if tui_pid is not None else fallback_message
+            "Switched to exact session" if not message else fallback_message
         )
 
     def _show_transient(self, message: str) -> None:
@@ -2280,14 +2366,21 @@ def probe() -> int:
 def dump_state(seconds: float = 2.0) -> int:
     endpoints = discover_services()
     store = SessionStore()
+    tuis: list[TuiRegistration] = []
     for endpoint in endpoints:
+        client = OpenCodeClient(endpoint)
         try:
-            store.bootstrap(endpoint.url, *OpenCodeClient(endpoint).bootstrap())
-        except (OSError, ValueError, urllib.error.URLError):
+            store.bootstrap(endpoint.url, *client.bootstrap())
+        except (OSError, ValueError, urllib.error.URLError, RpcError):
             continue
+        try:
+            tuis.extend(client.list_tuis())
+        except Exception:
+            # Diagnostics must survive any per-endpoint routing failure.
+            pass
     if seconds > 0:
         time.sleep(min(seconds, 5))
-    print(json.dumps(store.safe_snapshot(), ensure_ascii=False, indent=2))
+    print(json.dumps(store.safe_snapshot(tuis), ensure_ascii=False, indent=2))
     return 0 if endpoints else 1
 
 
