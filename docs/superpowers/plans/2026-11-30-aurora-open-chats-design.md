@@ -85,7 +85,7 @@ Add to `SessionStoreTests`:
 
 - [ ] **Step 2: Run tests to verify they fail**
 
-Run: `$env:QT_QPA_PLATFORM="offscreen"; python -m unittest tests.test_widget -v`
+Run: `$env:QT_QPA_PLATFORM="offscreen"; python -m unittest discover -s tests -p test_widget.py`
 Expected: FAIL with `reduce_event` dropping form events and `SessionState` lacking `pending_questions`.
 
 - [ ] **Step 3: Implement protocol and state**
@@ -177,7 +177,7 @@ Create `assets/icons/question-mark.svg` with a 24×24 amber question mark path u
 
 - [ ] **Step 4: Run tests to verify they pass**
 
-Run: `$env:QT_QPA_PLATFORM="offscreen"; python -m unittest tests.test_widget -v`
+Run: `$env:QT_QPA_PLATFORM="offscreen"; python -m unittest discover -s tests -p test_widget.py`
 Expected: all `tests/test_widget.py` tests PASS.
 
 - [ ] **Step 5: Commit**
@@ -239,7 +239,7 @@ Add to `SessionStoreTests`:
 
 - [ ] **Step 2: Run tests to verify they fail**
 
-Run: `$env:QT_QPA_PLATFORM="offscreen"; python -m unittest tests.test_widget.SessionStoreTests -v`
+Run: `$env:QT_QPA_PLATFORM="offscreen"; python -m unittest discover -s tests -p test_widget.py -k SessionStoreTests`
 Expected: FAIL because `apply_event` ignores form events.
 
 - [ ] **Step 3: Implement transitions**
@@ -267,7 +267,7 @@ Insert before the `return signals` at the end of `SessionStore.apply_event`:
 
 - [ ] **Step 4: Run tests to verify they pass**
 
-Run: `$env:QT_QPA_PLATFORM="offscreen"; python -m unittest tests.test_widget.SessionStoreTests -v`
+Run: `$env:QT_QPA_PLATFORM="offscreen"; python -m unittest discover -s tests -p test_widget.py -k SessionStoreTests`
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
@@ -339,7 +339,7 @@ class SoundPlayerTests(unittest.TestCase):
 
 - [ ] **Step 3: Run tests to verify they fail**
 
-Run: `$env:QT_QPA_PLATFORM="offscreen"; python -m unittest tests.test_widget.SoundPlayerTests -v`
+Run: `$env:QT_QPA_PLATFORM="offscreen"; python -m unittest discover -s tests -p test_widget.py -k SoundPlayerTests`
 Expected: FAIL with `NameError: SoundPlayer`.
 
 - [ ] **Step 4: Implement SoundPlayer**
@@ -384,7 +384,7 @@ Add `from typing import Callable` to the existing typing import line in `widget.
 
 - [ ] **Step 5: Verify SoundPlayer tests pass**
 
-Run: `$env:QT_QPA_PLATFORM="offscreen"; python -m unittest tests.test_widget.SoundPlayerTests -v`
+Run: `$env:QT_QPA_PLATFORM="offscreen"; python -m unittest discover -s tests -p test_widget.py -k SoundPlayerTests`
 Expected: PASS.
 
 - [ ] **Step 6: Commit**
@@ -445,7 +445,7 @@ Add to `NavigationTests`:
 
 - [ ] **Step 2: Run tests to verify they fail**
 
-Run: `$env:QT_QPA_PLATFORM="offscreen"; python -m unittest tests.test_widget.SessionStoreTests tests.test_widget.NavigationTests -v`
+Run: `$env:QT_QPA_PLATFORM="offscreen"; python -m unittest discover -s tests -p test_widget.py`
 Expected: FAIL because `visible_rows` takes no TUI roots and `bootstrap` takes no `root_ids`.
 
 - [ ] **Step 3: Implement TUI roots**
@@ -559,7 +559,7 @@ In `EventWorker.run`, replace the bootstrap call block with:
 
 - [ ] **Step 4: Run tests to verify they pass**
 
-Run: `$env:QT_QPA_PLATFORM="offscreen"; python -m unittest tests.test_widget -v`
+Run: `$env:QT_QPA_PLATFORM="offscreen"; python -m unittest discover -s tests -p test_widget.py`
 Expected: PASS, including existing session tree tests.
 
 - [ ] **Step 5: Commit**
@@ -613,7 +613,7 @@ Add to `tests/test_qt_ui.py`:
 
 - [ ] **Step 2: Run tests to verify they fail**
 
-Run: `$env:QT_QPA_PLATFORM="offscreen"; python -m unittest tests.test_qt_ui -v`
+Run: `$env:QT_QPA_PLATFORM="offscreen"; python -m unittest discover -s tests -p test_qt_ui.py`
 Expected: FAIL because `dropdown_rows`, `expanded_keys`, `CARD_HEIGHT` expansion and `update_children` do not exist.
 
 - [ ] **Step 3: Implement dropdown data and UI**
@@ -689,7 +689,7 @@ Create `assets/icons/chevron-down.svg` as a 24×24 down chevron in `#8A93A8`.
 
 - [ ] **Step 4: Run tests to verify they pass**
 
-Run: `$env:QT_QPA_PLATFORM="offscreen"; python -m unittest tests.test_qt_ui -v`
+Run: `$env:QT_QPA_PLATFORM="offscreen"; python -m unittest discover -s tests -p test_qt_ui.py`
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
@@ -725,7 +725,7 @@ Add to `NavigationThreadingTests`:
 
 - [ ] **Step 2: Run tests to verify they fail**
 
-Run: `$env:QT_QPA_PLATFORM="offscreen"; python -m unittest tests.test_widget.NavigationThreadingTests -v`
+Run: `$env:QT_QPA_PLATFORM="offscreen"; python -m unittest discover -s tests -p test_widget.py -k NavigationThreadingTests`
 Expected: FAIL because `focus_session` does not accept `tui_id`.
 
 - [ ] **Step 3: Implement explicit TUI routing**
@@ -787,7 +787,7 @@ Existing fallback behavior remains: if `registration` is missing or `select_sess
 
 - [ ] **Step 4: Run tests to verify they pass**
 
-Run: `$env:QT_QPA_PLATFORM="offscreen"; python -m unittest tests.test_widget -v`
+Run: `$env:QT_QPA_PLATFORM="offscreen"; python -m unittest discover -s tests -p test_widget.py`
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
@@ -826,7 +826,7 @@ Use the existing `run_installer` helper or add one that invokes `Install-Widget.
 
 - [ ] **Step 2: Run tests to verify they fail**
 
-Run: `$env:QT_QPA_PLATFORM="offscreen"; python -m unittest tests.test_install_script -v`
+Run: `$env:QT_QPA_PLATFORM="offscreen"; python -m unittest discover -s tests -p test_install_script.py`
 Expected: FAIL because the installer does not copy WAV files.
 
 - [ ] **Step 3: Implement installer copy**
