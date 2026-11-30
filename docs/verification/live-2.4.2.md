@@ -162,34 +162,54 @@ Static/automated evidence for the new behavior:
   both byte payloads under `install/assets/sounds`. `Install-Widget.ps1` was
   not modified in this task.
 
-## Automated/headless verification for routing-state fix (2026-11-30)
+## Automated/headless verification for routing-state fixes (2026-11-30)
 
 No new live manual check was performed for this task. The live exact-navigation
 evidence above is retained as historical evidence; everything below is static
 or headless automation in this worktree.
 
-- Python suite with headless Qt: 154 tests, all passing
+- Python suite with headless Qt: 160 tests, all passing
   (`$env:QT_QPA_PLATFORM="offscreen"; python -m unittest discover -s tests -p "test_*.py" -v`).
-  Six targeted RED/GREEN groups were run first: periodic polling, per-server
+  The earlier six targeted RED/GREEN groups covered periodic polling, per-server
   sticky status, server-scoped dropdown/card promotion, question timing/detail,
-  status priority, and neutral navigation failure.
+  status priority, and neutral navigation failure. This follow-up added targeted
+  RED/GREEN checks for the authoritative status order, stale endpoint cleanup,
+  per-server `connection` sticky state, and the polling-interval range guard;
+  the final group only updated documentation and counts.
 - Plugin suite: `npm test --prefix plugin` — 23 tests, all passing.
 - `python -m py_compile widget.py` and `git diff --check` — clean.
 - Periodic routing: `TuiPollWorker` owns `listTuis()` with its own
   `OpenCodeClient`, `TUI_POLL_INTERVAL = 5.0`, and `stop_event.wait(interval)`;
   `EventWorker` only calls `bootstrap()` once and reads SSE. `_start_worker`
-  starts one of each per endpoint, and `close()` stops both through the shared
-  `stop_event`. The routing signature includes TUI instance ID, PID, current
+  starts one of each per endpoint with an endpoint-owned `threading.Event`,
+  and `close()` stops the global discovery event plus every endpoint event.
+  The routing signature includes TUI instance ID, PID, current
   session ID, directory, and server URL; bootstrap is emitted on first success,
   on change, and after error recovery. Covered by `TuiPollWorkerTests`,
   `test_event_worker_bootstraps_once_and_only_reads_sse`, and
   `test_start_worker_starts_one_event_and_one_poll_worker_per_endpoint`.
+- Disappearing endpoints are retired in the UI thread: `active_service_urls`
+  is replaced with the live URL set, stale endpoint events are set, and the
+  stale worker/poll-worker/client/stop-event/sticky entries and server-specific
+  `tui_roots` are removed while legacy empty-URL registrations are retained.
+  Late `tuis`, `tuis_error`, `bootstrap`, `event`, and `connection` payloads
+  from inactive servers are ignored; `navigation` payloads are still handled
+  neutrally. A rediscovered endpoint gets fresh workers and a fresh stop event.
+  Covered by `test_stale_service_retires_workers_clients_sticky_and_roots`,
+  `test_late_events_from_retired_server_are_ignored`,
+  `test_navigation_from_retired_server_still_reports_neutral_result`,
+  `test_reappearing_service_recreates_workers_with_fresh_stop_event`, and
+  `test_close_stops_global_and_all_per_endpoint_events`.
 - Sticky connection status is kept per server: a failure on one server no
   longer clears another server's success, an empty TUI list reports
-  `Plugin not loaded in any TUI` only for that server, and
-  `Переподключение…` persists until that server recovers. Covered by
-  `test_tuis_error_is_sticky_only_until_that_server_recovers` and the existing
-  sticky/bootstrap tests.
+  `Plugin not loaded in any TUI` only for that server, `connection` events set
+  that server's `Переподключение…` state through the aggregate refresh, and a
+  successful `tuis` poll replaces only that server's sticky state: it clears to
+  `""` when registrations exist and reports `Plugin not loaded in any TUI` when
+  the list is empty. Covered by
+  `test_tuis_error_is_sticky_only_until_that_server_recovers`,
+  `test_connection_event_is_sticky_per_server_and_cleared_by_tui_poll`, and the
+  existing sticky/bootstrap tests.
 - Dropdown and card promotion match current TUI sessions by
   `(server_url, session_id)`, with legacy empty-URL registrations kept as
   compatibility fallbacks. Covered by
@@ -204,8 +224,14 @@ or headless automation in this worktree.
   `test_safe_snapshot_does_not_expose_question_timing`,
   `test_question_parent_card_shows_wait_text_and_question_timer`, and
   `test_question_child_keeps_title_icon_and_timer`.
-- Status priority is `question`, `permission`, `retry`, `error`, `busy`, `idle`.
-  Covered by `test_status_priority_is_question_permission_retry_error_busy_idle`.
+- Status priority is `question`, `permission`, `retry`, `busy`, `error`,
+  `idle`. `error` + `active`/`tools` stays `busy`, while pure `error` remains
+  `error`; a tool failure does not clear `active`. Covered by
+  `test_status_priority_is_question_permission_retry_busy_error_idle` and
+  `test_tool_events_track_name_without_arguments_and_clear_by_call_id`.
+- The polling guard asserts `0 < TUI_POLL_INTERVAL < 10.0`, keeping `5.0`
+  strictly below the plugin registry TTL. Covered by
+  `test_poll_interval_constant_is_under_registry_ttl`.
 - Navigation activation exceptions and `False` returns show only
   `Точный переход недоступен`; the exception text never reaches the UI and
   `_drain_events` keeps processing. Covered by

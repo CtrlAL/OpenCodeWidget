@@ -87,6 +87,9 @@ QUESTION_WAIT_MESSAGE = "ожидает ответа"
 CONNECTION_RECONNECT_MESSAGE = "Переподключение…"
 NO_PLUGIN_MESSAGE = "Plugin not loaded in any TUI"
 NO_SERVICE_MESSAGE = "OpenCode service not found"
+ROUTING_EVENT_KINDS = frozenset(
+    {"tuis", "tuis_error", "bootstrap", "event", "connection"}
+)
 STATUS_COLORS = {
     "busy": "#56d77a",
     "question": "#e7b955",
@@ -332,10 +335,10 @@ class SessionState:
             return "permission"
         if self.retrying:
             return "retry"
-        if self.error:
-            return "error"
         if self.active or self.tools:
             return "busy"
+        if self.error:
+            return "error"
         return "idle"
 
     @property
@@ -1876,6 +1879,8 @@ class AuroraWindow(QWidget):
         self.tui_roots: list[TuiRegistration] = []
         self.events: queue.Queue[tuple[str, str, Any]] = queue.Queue()
         self.stop_event = threading.Event()
+        self.active_service_urls: set[str] = set()
+        self.worker_stop_events: dict[str, threading.Event] = {}
         self.workers: dict[str, EventWorker] = {}
         self.poll_workers: dict[str, TuiPollWorker] = {}
         self.clients: dict[str, OpenCodeClient] = {}
@@ -2101,13 +2106,25 @@ class AuroraWindow(QWidget):
     def _start_worker(self, endpoint: ServiceEndpoint) -> None:
         if endpoint.url in self.workers:
             return
+        stop_event = threading.Event()
+        self.worker_stop_events[endpoint.url] = stop_event
         self.clients[endpoint.url] = OpenCodeClient(endpoint)
-        worker = EventWorker(endpoint, self.events, self.stop_event)
-        poll_worker = TuiPollWorker(endpoint, self.events, self.stop_event)
+        worker = EventWorker(endpoint, self.events, stop_event)
+        poll_worker = TuiPollWorker(endpoint, self.events, stop_event)
         self.workers[endpoint.url] = worker
         self.poll_workers[endpoint.url] = poll_worker
         worker.start()
         poll_worker.start()
+
+    def _retire_service(self, server_url: str) -> None:
+        """Stop and forget one endpoint without disturbing the others."""
+        stop_event = self.worker_stop_events.pop(server_url, None)
+        if stop_event is not None:
+            stop_event.set()
+        self.workers.pop(server_url, None)
+        self.poll_workers.pop(server_url, None)
+        self.clients.pop(server_url, None)
+        self.connection_sticky.pop(server_url, None)
 
     def _refresh_connection_message(self) -> None:
         """Resolve sticky statuses per server instead of overwriting them."""
@@ -2128,8 +2145,24 @@ class AuroraWindow(QWidget):
         try:
             while True:
                 kind, server_url, payload = self.events.get_nowait()
+                if (
+                    kind in ROUTING_EVENT_KINDS
+                    and server_url not in self.active_service_urls
+                ):
+                    continue
                 if kind == "services":
-                    endpoints = payload
+                    endpoints = list(payload)
+                    live_urls = {endpoint.url for endpoint in endpoints}
+                    stale_urls = self.active_service_urls - live_urls
+                    self.active_service_urls = live_urls
+                    for stale_url in stale_urls:
+                        self._retire_service(stale_url)
+                    self.tui_roots = [
+                        registration
+                        for registration in self.tui_roots
+                        if not registration.server_url
+                        or registration.server_url in live_urls
+                    ]
                     if not endpoints:
                         self.connection_sticky[""] = NO_SERVICE_MESSAGE
                     else:
@@ -2188,8 +2221,9 @@ class AuroraWindow(QWidget):
                 elif kind == "navigation":
                     snapshot, tui_pid, hwnd, message = payload
                     self._apply_navigation(snapshot, tui_pid, hwnd, message)
-                elif kind == "connection" and not self.store.visible_rows():
-                    self.connection_message = CONNECTION_RECONNECT_MESSAGE
+                elif kind == "connection":
+                    self.connection_sticky[server_url] = CONNECTION_RECONNECT_MESSAGE
+                    self._refresh_connection_message()
         except queue.Empty:
             pass
         self._render()
@@ -2513,6 +2547,8 @@ class AuroraWindow(QWidget):
 
     def close(self) -> None:  # type: ignore[override]
         self.stop_event.set()
+        for stop_event in self.worker_stop_events.values():
+            stop_event.set()
         for timer in (self.drain_timer, self.tick_timer, self.discovery_timer):
             timer.stop()
         super().close()

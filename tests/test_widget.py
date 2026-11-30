@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import threading
 import time
 import unittest
 import uuid
@@ -313,7 +314,9 @@ class SessionStoreTests(unittest.TestCase):
             },
         )
         self.assertIsNone(state.tool_name)
-        self.assertEqual(state.status, "error")
+        self.assertTrue(state.error)
+        self.assertTrue(state.active)
+        self.assertEqual(state.status, "busy")
 
     def test_visible_rows_group_child_under_parent(self):
         child = {
@@ -678,32 +681,42 @@ class SessionStateTests(unittest.TestCase):
         )
         self.assertEqual(state.status, "question")
 
-    def test_status_priority_is_question_permission_retry_error_busy_idle(self) -> None:
+    def test_status_priority_is_question_permission_retry_busy_error_idle(self) -> None:
         cases = (
-            (
-                "permission over error",
-                dict(error=True, pending_permissions={"p1"}),
-                "permission",
-            ),
-            (
-                "retry over error",
-                dict(error=True, retrying=True),
-                "retry",
-            ),
-            (
-                "error over busy",
-                dict(error=True, active=True),
-                "error",
-            ),
-            (
-                "error over idle",
-                dict(error=True),
-                "error",
-            ),
             (
                 "question over permission",
                 dict(pending_questions={"q1"}, pending_permissions={"p1"}),
                 "question",
+            ),
+            (
+                "permission over retry",
+                dict(retrying=True, pending_permissions={"p1"}),
+                "permission",
+            ),
+            (
+                "retry over busy",
+                dict(active=True, retrying=True),
+                "retry",
+            ),
+            (
+                "busy over error with active",
+                dict(error=True, active=True),
+                "busy",
+            ),
+            (
+                "busy over error with tools",
+                dict(error=True, tools={"call_1": ("edit", 1.0)}),
+                "busy",
+            ),
+            (
+                "pure error",
+                dict(error=True),
+                "error",
+            ),
+            (
+                "idle",
+                {},
+                "idle",
             ),
         )
         for name, kwargs, expected in cases:
@@ -738,7 +751,8 @@ class TuiPollWorkerTests(unittest.TestCase):
         factory.assert_called_once_with(self.endpoint)
 
     def test_poll_interval_constant_is_under_registry_ttl(self) -> None:
-        self.assertEqual(widget.TUI_POLL_INTERVAL, 5.0)
+        self.assertGreater(widget.TUI_POLL_INTERVAL, 0)
+        self.assertLess(widget.TUI_POLL_INTERVAL, 10.0)
 
     def test_poll_worker_polls_repeatedly_and_bootstraps_only_on_routing_change(self) -> None:
         client = mock.Mock()
@@ -1054,6 +1068,8 @@ class NavigationThreadingTests(unittest.TestCase):
     def setUp(self) -> None:
         self.window = widget.AuroraWindow(autostart=False)
         self.server = "http://127.0.0.1:28894"
+        self.other_server = "http://127.0.0.1:28895"
+        self.window.active_service_urls = {self.server, self.other_server}
         self.root = widget.SessionState(
             server_url=self.server,
             session_id="ses_root",
@@ -1219,6 +1235,54 @@ class NavigationThreadingTests(unittest.TestCase):
             self.window.connection_message, "Plugin not loaded in any TUI"
         )
 
+    def test_connection_event_is_sticky_per_server_and_cleared_by_tui_poll(self) -> None:
+        a_root = widget.TuiRegistration(
+            "tui_a", 10, r"F:\Projects\Alpha", "ses_a", self.server
+        )
+        b_root = widget.TuiRegistration(
+            "tui_b", 20, r"F:\Projects\Beta", "ses_b", self.other_server
+        )
+        self.window.active_service_urls = {self.server, self.other_server}
+        self.window.connection_sticky = {
+            self.server: widget.NO_PLUGIN_MESSAGE,
+            self.other_server: widget.CONNECTION_RECONNECT_MESSAGE,
+        }
+        self.window.connection_message = widget.CONNECTION_RECONNECT_MESSAGE
+
+        self.window.events.put(("connection", self.server, "timeout"))
+        with mock.patch.object(self.window, "_render"):
+            self.window._drain_events()
+        self.assertEqual(
+            self.window.connection_sticky[self.server],
+            widget.CONNECTION_RECONNECT_MESSAGE,
+        )
+        self.assertEqual(
+            self.window.connection_sticky[self.other_server],
+            widget.CONNECTION_RECONNECT_MESSAGE,
+        )
+        self.assertEqual(
+            self.window.connection_message, widget.CONNECTION_RECONNECT_MESSAGE
+        )
+
+        self.window.events.put(("tuis", self.server, [a_root]))
+        with mock.patch.object(self.window, "_render"):
+            self.window._drain_events()
+        self.assertEqual(self.window.connection_sticky[self.server], "")
+        self.assertEqual(
+            self.window.connection_sticky[self.other_server],
+            widget.CONNECTION_RECONNECT_MESSAGE,
+        )
+        self.assertEqual(
+            self.window.connection_message, widget.CONNECTION_RECONNECT_MESSAGE
+        )
+
+        self.window.events.put(("tuis", self.other_server, [b_root]))
+        with mock.patch.object(self.window, "_render"):
+            self.window._drain_events()
+        self.assertEqual(self.window.connection_sticky[self.server], "")
+        self.assertEqual(self.window.connection_sticky[self.other_server], "")
+        self.assertEqual(self.window.connection_message, "")
+
     def test_tuis_error_then_bootstrap_keeps_reconnecting_message(self) -> None:
         known = [
             widget.TuiRegistration("tui_a", 10, r"F:\Projects\Alpha", "ses_child")
@@ -1306,14 +1370,221 @@ class NavigationThreadingTests(unittest.TestCase):
             self.window._start_worker(endpoint)
             self.window._start_worker(endpoint)
 
-        event_worker.assert_called_once_with(
-            endpoint, self.window.events, self.window.stop_event
-        )
-        poll_worker.assert_called_once_with(
-            endpoint, self.window.events, self.window.stop_event
-        )
+        event_worker.assert_called_once()
+        poll_worker.assert_called_once()
+        event_args = event_worker.call_args.args
+        poll_args = poll_worker.call_args.args
+        self.assertEqual(event_args[:2], (endpoint, self.window.events))
+        self.assertEqual(poll_args[:2], (endpoint, self.window.events))
+        endpoint_stop = event_args[2]
+        self.assertIs(endpoint_stop, poll_args[2])
+        self.assertIsNot(endpoint_stop, self.window.stop_event)
+        self.assertIs(self.window.worker_stop_events[self.server], endpoint_stop)
         event_worker.return_value.start.assert_called_once_with()
         poll_worker.return_value.start.assert_called_once_with()
+
+    def _install_workers(self, server_url: str) -> threading.Event:
+        endpoint = widget.ServiceEndpoint(server_url, "secret")
+        with (
+            mock.patch.object(widget, "OpenCodeClient"),
+            mock.patch.object(widget, "EventWorker") as event_worker,
+            mock.patch.object(widget, "TuiPollWorker") as poll_worker,
+        ):
+            self.window._start_worker(endpoint)
+        stop_event = event_worker.call_args.args[2]
+        self.assertIs(stop_event, poll_worker.call_args.args[2])
+        return stop_event
+
+    def test_stale_service_retires_workers_clients_sticky_and_roots(self) -> None:
+        stale = self.server
+        live = self.other_server
+        stale_stop = self._install_workers(stale)
+        live_stop = self._install_workers(live)
+        legacy = widget.TuiRegistration("tui_legacy", 5, r"C:\Legacy", "ses_legacy")
+        stale_root = widget.TuiRegistration(
+            "tui_stale", 10, r"F:\Projects\Alpha", "ses_stale", stale
+        )
+        live_root = widget.TuiRegistration(
+            "tui_live", 20, r"F:\Projects\Beta", "ses_live", live
+        )
+        self.window.tui_roots = [stale_root, legacy, live_root]
+        self.window.connection_sticky = {
+            stale: widget.CONNECTION_RECONNECT_MESSAGE,
+            live: widget.NO_PLUGIN_MESSAGE,
+        }
+        self.window.store._sessions[(stale, "ses_stale")] = widget.SessionState(
+            server_url=stale, session_id="ses_stale", active=True
+        )
+        self.window.store._sessions[(live, "ses_live")] = widget.SessionState(
+            server_url=live, session_id="ses_live", active=True
+        )
+        self.window.active_service_urls = {stale, live}
+        self.window.events.put(
+            (
+                "services",
+                "",
+                [widget.ServiceEndpoint(live, "secret")],
+            )
+        )
+
+        with mock.patch.object(self.window, "_render"):
+            self.window._drain_events()
+
+        self.assertTrue(stale_stop.is_set())
+        self.assertFalse(live_stop.is_set())
+        for mapping in (
+            self.window.workers,
+            self.window.poll_workers,
+            self.window.clients,
+            self.window.worker_stop_events,
+            self.window.connection_sticky,
+        ):
+            self.assertNotIn(stale, mapping)
+            self.assertIn(live, mapping)
+        self.assertEqual(self.window.active_service_urls, {live})
+        self.assertEqual(self.window.tui_roots, [legacy, live_root])
+        self.assertFalse(
+            any(registration.server_url == stale for registration in self.window.tui_roots)
+        )
+        self.assertFalse(
+            any(
+                row.state.server_url == stale
+                for row in self.window.store.visible_rows(self.window.tui_roots)
+            )
+        )
+
+    def test_late_events_from_retired_server_are_ignored(self) -> None:
+        stale = self.server
+        live = self.other_server
+        self.window.active_service_urls = {live}
+        live_root = widget.TuiRegistration(
+            "tui_live", 20, r"F:\Projects\Beta", "ses_live", live
+        )
+        legacy = widget.TuiRegistration("tui_legacy", 5, r"C:\Legacy", "ses_legacy")
+        self.window.tui_roots = [legacy, live_root]
+        self.window.connection_sticky = {live: widget.NO_PLUGIN_MESSAGE}
+        baseline_sessions = dict(self.window.store._sessions)
+
+        self.window.events.put(
+            (
+                "tuis",
+                stale,
+                [
+                    widget.TuiRegistration(
+                        "tui_ghost", 99, r"F:\Projects\Ghost", "ses_ghost", stale
+                    )
+                ],
+            )
+        )
+        self.window.events.put(("tuis_error", stale, None))
+        self.window.events.put(
+            (
+                "bootstrap",
+                stale,
+                ([{"id": "ses_ghost"}], set(), {}, {}),
+            )
+        )
+        self.window.events.put(
+            (
+                "event",
+                stale,
+                {
+                    "type": "session.status",
+                    "data": {"sessionID": "ses_ghost", "status": "busy"},
+                },
+            )
+        )
+        self.window.events.put(("connection", stale, "timeout"))
+
+        with mock.patch.object(self.window, "_render"):
+            self.window._drain_events()
+
+        self.assertEqual(self.window.tui_roots, [legacy, live_root])
+        self.assertEqual(self.window.connection_sticky, {live: widget.NO_PLUGIN_MESSAGE})
+        self.assertEqual(self.window.store._sessions, baseline_sessions)
+
+    def test_navigation_from_retired_server_still_reports_neutral_result(self) -> None:
+        stale = self.server
+        self.window.active_service_urls = {self.other_server}
+        snapshot = self._captured_snapshot()
+        self.window.events.put(
+            (
+                "navigation",
+                stale,
+                (snapshot, 4242, 99, widget.NAVIGATION_FAILURE_MESSAGE),
+            )
+        )
+
+        with (
+            mock.patch.object(widget, "activate_window", return_value=False),
+            mock.patch.object(self.window, "_show_transient") as show,
+            mock.patch.object(self.window, "_render"),
+        ):
+            self.window._drain_events()
+
+        show.assert_called_once_with(widget.NAVIGATION_FAILURE_MESSAGE)
+
+    def test_reappearing_service_recreates_workers_with_fresh_stop_event(self) -> None:
+        stale = self.server
+        live = self.other_server
+        old_stop = self._install_workers(stale)
+        self._install_workers(live)
+        self.window.active_service_urls = {stale, live}
+        self.window.events.put(
+            (
+                "services",
+                "",
+                [widget.ServiceEndpoint(live, "secret")],
+            )
+        )
+        with mock.patch.object(self.window, "_render"):
+            self.window._drain_events()
+        self.assertTrue(old_stop.is_set())
+        self.assertNotIn(stale, self.window.workers)
+        self.window.active_service_urls = {live}
+
+        with (
+            mock.patch.object(widget, "OpenCodeClient"),
+            mock.patch.object(widget, "EventWorker") as event_worker,
+            mock.patch.object(widget, "TuiPollWorker") as poll_worker,
+        ):
+            self.window.events.put(
+                (
+                    "services",
+                    "",
+                    [
+                        widget.ServiceEndpoint(stale, "secret"),
+                        widget.ServiceEndpoint(live, "secret"),
+                    ],
+                )
+            )
+            with mock.patch.object(self.window, "_render"):
+                self.window._drain_events()
+
+        event_worker.assert_called_once()
+        poll_worker.assert_called_once()
+        new_stop = event_worker.call_args.args[2]
+        self.assertIs(new_stop, poll_worker.call_args.args[2])
+        self.assertIsNot(new_stop, old_stop)
+        self.assertFalse(new_stop.is_set())
+        self.assertIs(self.window.worker_stop_events[stale], new_stop)
+        self.assertEqual(self.window.active_service_urls, {stale, live})
+
+    def test_close_stops_global_and_all_per_endpoint_events(self) -> None:
+        first_stop = self._install_workers(self.server)
+        second_stop = self._install_workers(self.other_server)
+        self.assertIsNot(first_stop, second_stop)
+
+        for timer in (self.window.drain_timer, self.window.tick_timer, self.window.discovery_timer):
+            with mock.patch.object(timer, "stop") as stop_timer:
+                self.window.close()
+                stop_timer.assert_called_once_with()
+
+        self.assertTrue(self.window.stop_event.is_set())
+        self.assertTrue(first_stop.is_set())
+        self.assertTrue(second_stop.is_set())
+        for stop_event in self.window.worker_stop_events.values():
+            self.assertTrue(stop_event.is_set())
 
     def test_worker_uses_snapshot_without_touching_store_or_clients(self) -> None:
         snapshot = self._captured_snapshot(tui_id="tui_a", tui_pid=4242)
@@ -1580,6 +1851,7 @@ class SoundWiringTests(unittest.TestCase):
 
     def make_app(self) -> widget.AuroraWindow:
         window = widget.AuroraWindow(autostart=False)
+        window.active_service_urls = {self.server}
         self.addCleanup(window.close)
         return window
 
