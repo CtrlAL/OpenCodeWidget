@@ -364,6 +364,21 @@ class SessionStoreTests(unittest.TestCase):
         tuis = [widget.TuiRegistration("tui_1", 10, "C:/p", None)]
         self.assertEqual(self.store.visible_rows(tuis), [])
 
+    def test_visible_rows_distinguishes_explicit_empty_tuis_from_omitted(self):
+        now = time.time()
+        self.store.bootstrap(
+            self.server,
+            sessions=[self.session],
+            active_ids={"ses_root"},
+            messages={},
+            permissions={},
+        )
+        self.assertEqual(self.store.visible_rows([], now=now), [])
+        self.assertEqual(
+            [row.session_id for row in self.store.visible_rows(now=now)],
+            ["ses_root"],
+        )
+
     def test_visible_rows_keeps_ancestors_for_tui_on_child_session(self):
         child = {
             "id": "ses_child",

@@ -90,9 +90,9 @@ An acknowledged exact switch shows `Точный переход выполнен
   карточками. Карточка idle остаётся видимой, пока сессия открыта в TUI.
 - Раскрывающийся список показывает только активных и ожидающих
   (active/waiting) субагентов: работа, вопрос, permission/retry и сессии,
-  открытые в TUI. Завершённые idle-строки скрываются.
+  открытые в TUI. Завершённые idle-записи скрываются.
 - Символ `?` означает ожидающий вопрос. Состояние вопроса имеет приоритет над
-  работающим состоянием; текст вопроса и ответы не сохраняются.
+  `busy`; текст вопроса и ответы не сохраняются.
 - `question.wav` играет при появлении вопроса, `completed.wav` — после
   завершения реальной работы. Звуки относятся только к открытым чатам.
 - Звук подавляется при `mute` и когда окно виджета в фокусе. Пути к WAV-файлам
@@ -105,9 +105,11 @@ An acknowledged exact switch shows `Точный переход выполнен
 - Basic-auth credentials stay in memory. The widget never logs them, never
   reads them from disk for display, and the installer does not print
   configuration contents.
-- SSE events are reduced immediately to IDs, status, tool name, and timestamps.
-- Prompts, responses, tool arguments and output, permission resources,
-  environment variables, and conversation content are never logged or stored.
+- SSE events are reduced immediately to routing/status metadata (IDs, session
+  IDs, status, tool names, timestamps); prompts, tool payloads, and
+  permission resources are dropped before they reach the queue.
+- Responses, environment variables, and conversation content are never logged
+  or stored.
 - The plugin keeps only in-memory routing metadata: TUI instance ID, process
   ID, location directory, current session ID, and heartbeat time.
 - `--probe` and `--dump-state` print only service and routing diagnostics, not

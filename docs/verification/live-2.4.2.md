@@ -71,23 +71,29 @@ No new live manual run was performed for this task. The live exact-navigation
 evidence above is retained as historical evidence; everything below is static
 or headless automation run in this worktree.
 
-- Python suite with headless Qt: `QT_QPA_PLATFORM=offscreen python -m unittest
-  discover -s tests -p "test_*.py" -v` — 136 tests, all passing. The suite had
-  135 tests before the new README documentation test was added.
+- Python suite with headless Qt (PowerShell):
+  `$env:QT_QPA_PLATFORM = "offscreen"; python -m unittest discover -s tests -p "test_*.py" -v`
+  — 137 tests, all passing. The new test distinguishes an explicit empty TUI
+  scope from an omitted `tuis` argument.
 - Plugin suite: `npm test --prefix plugin` — 23 tests, all passing.
 - `python -m py_compile widget.py` — exit 0, no output.
 - `git diff --check` — exit 0, no output.
 
 Static/automated evidence for the new behavior:
 
-- TUI-scoped open chats: `EventWorker` calls `listTuis()` and bootstraps only
-  those current session IDs; `SessionStore.visible_rows(tui_roots)` limits
-  roots to live registrations. Covered by
+- TUI-scoped open chats: `EventWorker` calls `listTuis()` and passes TUI current
+  session IDs as `root_ids`; `bootstrap()` loads the union of `active_ids` and
+  those `root_ids`; `visible_rows(tui_roots)` then limits top-level cards to
+  live registrations. `visible_rows(None)` keeps legacy retention for older
+  callers, while an explicitly empty iterable yields no cards. A `tuis_error`
+  leaves `tui_roots` intact. Covered by
   `test_visible_rows_use_tui_current_sessions_as_roots`,
   `test_visible_rows_with_tui_without_current_session_hides_active_sessions`,
-  `test_visible_rows_keeps_ancestors_for_tui_on_child_session`, and
+  `test_visible_rows_keeps_ancestors_for_tui_on_child_session`,
   `test_bootstrap_fetches_tui_roots_even_when_idle` (idle TUI sessions remain
-  visible).
+  visible), `test_visible_rows_distinguishes_explicit_empty_tuis_from_omitted`,
+  `test_tuis_error_keeps_known_roots_and_reports_reconnecting`, and
+  `test_worker_emits_tuis_error_when_list_tuis_fails`.
 - Drop-down and navigation: `SessionStore.active_descendants` plus
   `AuroraWindow.dropdown_rows` keep non-idle descendants and descendants open
   in a TUI. Covered by `test_card_expands_only_active_descendants` and
@@ -104,11 +110,14 @@ Static/automated evidence for the new behavior:
   `test_reduce_event_keeps_only_question_form_metadata`,
   `test_question_status_has_priority_over_busy`, and the offscreen Qt test
   `test_question_status_shows_question_mark_glyph`.
-- Sounds: `SOUND_FOR_SIGNAL` maps only `question` and `completed`, and
-  `_drain_events` plays only for sessions present in `visible_rows(tui_roots)`.
-  Covered by `test_question_event_plays_once_for_visible_session`,
+- Sounds: `SOUND_FOR_SIGNAL` maps only `question` and `completed`.
+  `_drain_events` requires both a non-empty server-matched `tui_roots` list and
+  the event session to be present in `visible_rows(tui_roots)` for that same
+  server before playing. Covered by
+  `test_question_event_plays_once_for_visible_session`,
   `test_busy_to_idle_plays_completed_for_visible_session`,
   `test_event_without_tui_registration_does_not_play`,
+  `test_event_for_registration_of_other_server_does_not_play`,
   `test_event_for_session_outside_open_chats_does_not_play`, and the explicitly
   silent `test_permission_signal_does_not_play`.
 - Mute, focus, and debounce: `SoundPlayer.play` checks the muted/focused
@@ -128,6 +137,12 @@ Static/automated evidence for the new behavior:
   `test_safe_snapshot_reports_question_and_tui_count_without_routing_details`,
   `test_safe_snapshot_counts_tuis_only_for_their_server`, and
   `test_dump_state_uses_fresh_tuis_and_suppresses_rpc_errors`.
+- Documentation tests now locate the exact Russian section heading, assert the
+  `?`/pending-question wording, both sound names with their purposes,
+  mute/focus suppression, active/waiting subagents, the one-time TUI restart,
+  `question`/`tui_count` diagnostics, and the exact neutral navigation phrases.
+  They also reject `needs permission` and permission-sound claims without
+  forbidding permission as a visual status.
 - Installer: `Copy-Runtime` copies `assets` with `Copy-Item -Recurse -Force`.
   Static recursion is covered by
   `test_bundles_sounds_and_copies_assets_recursively`; the strengthened

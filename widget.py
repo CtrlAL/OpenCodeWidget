@@ -585,11 +585,12 @@ class SessionStore:
         return result
 
     def visible_rows(
-        self, tuis: Iterable[TuiRegistration] = (), now: float | None = None
+        self, tuis: Iterable[TuiRegistration] | None = None, now: float | None = None
     ) -> list[DisplayRow]:
         now = time.time() if now is None else now
-        tui_list = list(tuis)
-        has_tuis = bool(tui_list)
+        legacy_scope = tuis is None
+        tui_list = [] if legacy_scope else list(tuis)
+        has_tuis = not legacy_scope
         root_ids = {
             registration.current_session_id
             for registration in tui_list

@@ -122,12 +122,14 @@ class InstallerSourceTests(unittest.TestCase):
             (stale_plugin / "stale.txt").write_text("stale", encoding="utf-8")
             (stale_plugin / "plugin" / "src" / "rpc.ts").write_text("nested-old", encoding="utf-8")
 
+            source_literal = str(source).replace("'", "''")
+            install_literal = str(install).replace("'", "''")
             script = "\n".join(
                 [
                     "$ErrorActionPreference = 'Stop'",
                     "Set-StrictMode -Version Latest",
-                    f"$Source = '{source}'",
-                    f"$InstallDir = '{install}'",
+                    f"$Source = '{source_literal}'",
+                    f"$InstallDir = '{install_literal}'",
                     copy_runtime,
                     "Copy-Runtime",
                 ]
@@ -359,6 +361,13 @@ class DocumentationTests(unittest.TestCase):
         self.assertIn("credentials", source)
         self.assertIn("conversation content", source)
         self.assertRegex(source, r"never (log|store|retain)")
+        self.assertRegex(
+            source,
+            r"sse events are reduced[^.\n]{0,160}routing/status metadata",
+        )
+        for fragment in ("prompts", "tool payloads", "permission resources", "dropped"):
+            with self.subTest(fragment=fragment):
+                self.assertIn(fragment, source)
 
     def test_readme_documents_exact_switch_fallback_and_one_time_tui_restart(self) -> None:
         source = read(README).lower()
@@ -369,8 +378,10 @@ class DocumentationTests(unittest.TestCase):
 
     def test_readme_documents_open_chats_questions_and_sounds(self) -> None:
         source = read(README)
-        heading = re.search(r"(?mi)^##\s+[^\n]*[А-Яа-яЁё][^\n]*$", source)
-        self.assertIsNotNone(heading, "README lacks a Russian behaviour section")
+        heading = re.search(
+            r"(?mi)^##\s+Открытые чаты, вопросы и звуки\s*$", source
+        )
+        self.assertIsNotNone(heading, "README lacks the expected Russian section")
         tail = source[heading.start() :]
         following = re.search(r"(?m)^##\s+", tail[3:])
         section = tail[: following.start() + 3] if following else tail
@@ -381,17 +392,28 @@ class DocumentationTests(unittest.TestCase):
                 r"|(?:tui|зарегистрирован).{0,160}(?:открыт|чаты)"
             ),
             "active or waiting subagents": (
-                r"(?:активн|ожидающ|active|waiting).{0,120}"
-                r"(?:субагент|потом|subagent)"
-                r"|(?:субагент|потом|subagent).{0,120}"
-                r"(?:активн|ожидающ|active|waiting)"
+                r"(?:active/waiting|активн(?:ые|ых)[^.\n]{0,40}ожидающ)"
+                r"[^.\n]{0,80}(?:субагент|subagent|потом)"
             ),
-            "question mark": r"\?",
-            "question state": r"вопрос",
-            "question sound": r"question\.wav",
-            "completed sound": r"completed\.wav",
-            "mute suppresses sound": r"mute|беззвуч|заглуш",
-            "focus suppresses sound": r"фокус|активн(?:ое|ый) окно|active window",
+            "question mark means a pending question": (
+                r"`\?`[^.\n]{0,100}(?:ожидающ|вопрос)"
+                r"|(?:ожидающ|вопрос)[^.\n]{0,100}`\?`"
+            ),
+            "question sound has a purpose": (
+                r"question\.wav[^.\n]{0,120}(?:вопрос|question)"
+            ),
+            "completed sound has a purpose": (
+                r"completed\.wav[^.\n]{0,120}(?:заверш|completed|work)"
+            ),
+            "sound is suppressed by mute": r"звук подавляется[^.\n]{0,120}mute",
+            "sound is suppressed by focus": (
+                r"звук подавляется[^.\n]{0,120}"
+                r"(?:фокус|активн(?:ое|ый) окно|active window)"
+            ),
+            "question outranks busy": r"приоритет[^.\n]{0,80}`busy`",
+            "finished idle records are hidden": (
+                r"заверш(?:ён|ен)[^.\n]{0,80}idle[^.\n]{0,40}скр"
+            ),
             "one TUI restart": (
                 r"(?:од(?:ин|нократн)|1\s*раз).{0,80}(?:перезапуск|рестарт)"
                 r"|(?:перезапуск|рестарт).{0,80}(?:од(?:ин|нократн)|1\s*раз)"
@@ -401,6 +423,15 @@ class DocumentationTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertRegex(text, pattern, name)
 
+        self.assertNotIn("needs permission", source.lower())
+        permission_sound = re.compile(
+            r"(?i)(?:permission|разрешени)[^.\n]{0,80}"
+            r"(?:звук|играет|воспроизводит|звучит|play|sound)"
+            r"|(?:звук|играет|воспроизводит|звучит|play|sound)[^.\n]{0,80}"
+            r"(?:permission|разрешени)"
+        )
+        self.assertIsNone(permission_sound.search(source), "permission sound claim")
+
     def test_readme_documents_diagnostics(self) -> None:
         source = read(README)
         for fragment in (
@@ -409,6 +440,10 @@ class DocumentationTests(unittest.TestCase):
             "QT_QPA_PLATFORM=offscreen",
             "python -m unittest discover -s tests",
             "npm test --prefix plugin",
+            "question",
+            "tui_count",
+            "Точный переход выполнен",
+            "Точный переход недоступен",
         ):
             with self.subTest(fragment=fragment):
                 self.assertIn(fragment, source)
