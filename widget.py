@@ -558,6 +558,7 @@ class SessionStore:
         while parent_id and parent_id not in seen:
             if parent_id == root_id:
                 return depth
+            seen.add(parent_id)
             parent = self.find(state.server_url, parent_id)
             parent_id = parent.parent_id if parent else None
             depth += 1
@@ -578,6 +579,7 @@ class SessionStore:
             if state.status == "idle" and state.session_id not in current:
                 continue
             result.append(DisplayRow(state, depth))
+        result.sort(key=lambda row: (row.depth, row.session_id))
         return result
 
     def visible_rows(
@@ -1555,6 +1557,8 @@ class SessionCard(QFrame):
         self.setFixedHeight(CARD_HEIGHT)
         self.setCursor(Qt.PointingHandCursor)
         self.child_widgets: list[QFrame] = []
+        self.child_timer_labels: list[QLabel] = []
+        self._children_signature: tuple[tuple[str, str, str], ...] | None = None
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -1606,7 +1610,8 @@ class SessionCard(QFrame):
         self.update(row, time.time(), 0)
 
     def sizeHint(self) -> QSize:
-        return QSize(self.app.WIDTH - 8, self.height())
+        height = CARD_HEIGHT + len(self.child_widgets) * DROPDOWN_ROW_HEIGHT
+        return QSize(self.app.WIDTH - 8, height)
 
     @staticmethod
     def _timer_text(state: SessionState, now: float | None = None) -> str:
@@ -1616,6 +1621,23 @@ class SessionCard(QFrame):
         return ""
 
     def update_children(self, rows: list[DisplayRow]) -> None:
+        effective = rows if self.key in self.app.expanded_keys else []
+        signature = tuple(
+            (row.session_id, row.state.status, row.state.title) for row in effective
+        )
+        if (
+            signature == self._children_signature
+            and len(self.child_timer_labels) == len(effective)
+        ):
+            for index, (label, row) in enumerate(
+                zip(self.child_timer_labels, effective)
+            ):
+                label.setText(self._timer_text(row.state))
+                target = self.app.drag_targets.get(self.child_widgets[index])
+                if isinstance(target, SessionChildCard):
+                    target.row = row
+            return
+
         layout = self.layout()
         for widget in self.child_widgets:
             layout.removeWidget(widget)
@@ -1623,36 +1645,35 @@ class SessionCard(QFrame):
             widget.setParent(None)
             widget.deleteLater()
         self.child_widgets = []
+        self.child_timer_labels = []
 
-        if self.key in self.app.expanded_keys:
-            for row in rows:
-                child = QFrame(self)
-                child.setFixedHeight(DROPDOWN_ROW_HEIGHT)
-                child_layout = QHBoxLayout(child)
-                child_layout.setContentsMargins(30, 4, 8, 4)
-                child_layout.setSpacing(6)
-                visual = indicator_visual(row.state.status)
-                if visual.icon:
-                    indicator: QWidget = SvgIcon(
-                        visual.icon, AURORA_MUTED, 14, child
-                    )
-                else:
-                    indicator = StatusRing(child, 18, row.state.status)
-                child_layout.addWidget(indicator, 0, Qt.AlignVCenter)
-                label = QLabel(row.state.title, child)
-                label.setTextInteractionFlags(Qt.NoTextInteraction)
-                child_layout.addWidget(label, 1)
-                timer_label = QLabel(self._timer_text(row.state), child)
-                timer_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-                child_layout.addWidget(timer_label, 0)
-                layout.addWidget(child)
-                self.child_widgets.append(child)
-                child_key = (row.state.server_url, row.session_id)
-                self.app.register_card_target(
-                    child,
-                    SessionChildCard(self.app, child, row, child_key, self.key),
-                )
+        for row in effective:
+            child = QFrame(self)
+            child.setFixedHeight(DROPDOWN_ROW_HEIGHT)
+            child_layout = QHBoxLayout(child)
+            child_layout.setContentsMargins(30, 4, 8, 4)
+            child_layout.setSpacing(6)
+            visual = indicator_visual(row.state.status)
+            if visual.icon:
+                indicator: QWidget = SvgIcon(visual.icon, AURORA_MUTED, 14, child)
+            else:
+                indicator = StatusRing(child, 18, row.state.status)
+            child_layout.addWidget(indicator, 0, Qt.AlignVCenter)
+            label = QLabel(row.state.title, child)
+            label.setTextInteractionFlags(Qt.NoTextInteraction)
+            child_layout.addWidget(label, 1)
+            timer_label = QLabel(self._timer_text(row.state), child)
+            timer_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            child_layout.addWidget(timer_label, 0)
+            layout.addWidget(child)
+            self.child_widgets.append(child)
+            self.child_timer_labels.append(timer_label)
+            child_key = (row.state.server_url, row.session_id)
+            self.app.register_card_target(
+                child, SessionChildCard(row, child_key, self.key)
+            )
 
+        self._children_signature = signature
         self.setFixedHeight(
             CARD_HEIGHT + len(self.child_widgets) * DROPDOWN_ROW_HEIGHT
         )
@@ -1666,7 +1687,7 @@ class SessionCard(QFrame):
             rows = self.app.dropdown_rows(self.row.state)
         self.update_children(rows)
         if self.key in self.app.cards:
-            self.app._resize_for_cards()
+            self.app._resize_for_cards(self.app.transient_message)
 
     def update(  # type: ignore[override]
         self,
@@ -1716,12 +1737,10 @@ class SessionCard(QFrame):
         self.deleteLater()
 
 
-@dataclass(frozen=True)
+@dataclass
 class SessionChildCard:
     """Lightweight click target for a row inside an expanded card."""
 
-    app: "AuroraWindow"
-    widget: QWidget
     row: DisplayRow
     key: tuple[str, str]
     parent_key: tuple[str, str]
@@ -1870,9 +1889,15 @@ class AuroraWindow(QWidget):
 
         card = self.drag_targets[obj]
         if card is not None and kind == QEvent.HoverEnter:
-            self._hover(card.key)
+            hover_key = (
+                card.parent_key if isinstance(card, SessionChildCard) else card.key
+            )
+            self._hover(hover_key)
         if card is not None and kind == QEvent.HoverLeave:
-            self._unhover(card.key)
+            hover_key = (
+                card.parent_key if isinstance(card, SessionChildCard) else card.key
+            )
+            self._unhover(hover_key)
         if kind == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
             x, y = _global_position(event)
             self.drag.press(x, y, self.x(), self.y())
@@ -1997,7 +2022,12 @@ class AuroraWindow(QWidget):
                 if row.state.parent_id
                 else None
             )
+            seen_parent_keys: set[tuple[str, str]] = set()
             while parent_key and parent_key not in card_keys:
+                if parent_key in seen_parent_keys:
+                    parent_key = None
+                    break
+                seen_parent_keys.add(parent_key)
                 parent_row = rows_by_key.get(parent_key)
                 parent_state = (
                     parent_row.state
@@ -2053,13 +2083,21 @@ class AuroraWindow(QWidget):
         height = self.HEADER_HEIGHT + sum(heights) + 2
         if message and heights:
             height += 30
-        _, top, _, bottom = get_work_area()
-        height = max(self.HEADER_HEIGHT + 16, min(height, bottom - top - 16))
+        _left, work_top, right, work_bottom = get_work_area()
+        height = max(
+            self.HEADER_HEIGHT + 16, min(height, work_bottom - work_top - 16)
+        )
+        old_height = self.height()
+        old_top = self.y()
+        dragging = self.drag.dragged
         self.resize(self.WIDTH, height)
         if not self.positioned:
-            left, _, right, _ = get_work_area()
-            self.move(right - self.WIDTH - 12, bottom - height - 12)
+            self.move(right - self.WIDTH - 12, work_bottom - height - 12)
             self.positioned = True
+        elif height != old_height and not dragging:
+            new_top = old_top + old_height - height
+            new_top = max(work_top, min(new_top, work_bottom - height))
+            self.move(self.x(), new_top)
 
     def _hover(self, key: tuple[str, str]) -> None:
         if self.hover_key == key:

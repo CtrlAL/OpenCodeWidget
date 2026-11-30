@@ -6,9 +6,11 @@ import contextlib
 import io
 import os
 from pathlib import Path
+import threading
 import time
 import unittest
 from unittest import mock
+from typing import Any, Callable
 from xml.etree import ElementTree
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -59,6 +61,23 @@ class QtTestCase(unittest.TestCase):
             run_started=time.time(),
         )
         return widget.DisplayRow(state, depth)
+
+    @staticmethod
+    def run_with_timeout(
+        target: Callable[..., Any], *args: Any
+    ) -> tuple[bool, list[Any]]:
+        outcome: list[Any] = []
+
+        def run() -> None:
+            try:
+                outcome.append(target(*args))
+            except BaseException as error:  # surfaced by the caller's assertion
+                outcome.append(error)
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        thread.join(timeout=1)
+        return not thread.is_alive(), outcome
 
     @staticmethod
     def mouse_release() -> QMouseEvent:
@@ -205,6 +224,11 @@ class SessionCardTests(QtTestCase):
         self.assertEqual(
             card.height(), widget.CARD_HEIGHT + widget.DROPDOWN_ROW_HEIGHT
         )
+        card.setFixedHeight(widget.CARD_HEIGHT)
+        self.assertEqual(
+            card.sizeHint().height(),
+            widget.CARD_HEIGHT + widget.DROPDOWN_ROW_HEIGHT,
+        )
         window.close()
 
     def test_chevron_does_not_trigger_navigation(self) -> None:
@@ -243,6 +267,67 @@ class SessionCardTests(QtTestCase):
             window.eventFilter(child_widget, self.mouse_release())
             focus.assert_called_once()
             self.assertIs(focus.call_args.args[0], child.state)
+        window.eventFilter(child_widget, QEvent(QEvent.HoverEnter))
+        self.assertEqual(window.hover_key, card.key)
+        window.close()
+
+    def test_update_children_reuses_widgets_when_signature_unchanged(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        card = widget.SessionCard(window, self.make_row("ses_root"))
+        window.expanded_keys.add(card.key)
+        child = self.make_row("ses_child", depth=1)
+
+        card.update_children([child])
+        widgets = tuple(card.child_widgets)
+        target = window.drag_targets[widgets[0]]
+        card.update_children([child])
+
+        self.assertEqual(tuple(card.child_widgets), widgets)
+        self.assertIs(window.drag_targets[widgets[0]], target)
+        window.close()
+
+    def test_toggle_keeps_transient_message_height(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        server = "http://127.0.0.1:1"
+        window.store.bootstrap(
+            server,
+            [
+                {"id": "ses_root", "title": "Root", "location": {"directory": "C:/p"}},
+                {"id": "ses_child", "parentID": "ses_root", "title": "Child"},
+            ],
+            {"ses_child"},
+            {},
+            {},
+        )
+        window.tui_roots = [widget.TuiRegistration("t1", 10, "C:/p", "ses_root")]
+        row = widget.DisplayRow(window.store.get(server, "ses_root"), 0)
+        card = widget.SessionCard(window, row)
+        window.cards[card.key] = card
+        window.card_order = (card.key,)
+        window.transient_message = "Checking…"
+        window._resize_for_cards(window.transient_message)
+        before = window.height()
+
+        window.eventFilter(card.chevron, self.mouse_release())
+
+        self.assertEqual(
+            window.height(), before + widget.DROPDOWN_ROW_HEIGHT
+        )
+        window.close()
+
+    def test_destroy_removes_child_targets(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        card = widget.SessionCard(window, self.make_row("ses_root"))
+        window.expanded_keys.add(card.key)
+        card.update_children([self.make_row("ses_child", depth=1)])
+        child_widget = card.child_widgets[0]
+        chevron = card.chevron
+        self.assertIn(child_widget, window.drag_targets)
+
+        card.destroy()
+
+        self.assertNotIn(child_widget, window.drag_targets)
+        self.assertNotIn(chevron, window.button_targets)
         window.close()
 
 
@@ -292,6 +377,207 @@ class AuroraWindowTests(QtTestCase):
         self.assertEqual(
             [row.session_id for row in rows], ["child_busy", "child_idle"]
         )
+        window.close()
+
+    def test_active_descendants_stops_on_parent_cycle(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        server = "http://127.0.0.1:1"
+        window.store.bootstrap(
+            server,
+            [
+                {"id": "root", "title": "Root", "location": {"directory": "C:/p"}},
+                {"id": "child", "parentID": "b", "title": "Child"},
+                {"id": "b", "parentID": "c", "title": "B"},
+                {"id": "c", "parentID": "b", "title": "C"},
+            ],
+            {"child"},
+            {},
+            {},
+        )
+        root = window.store.get(server, "root")
+
+        finished, outcome = self.run_with_timeout(window.dropdown_rows, root)
+
+        self.assertTrue(finished, "parentID cycle kept the UI thread busy")
+        self.assertEqual(outcome, [[]])
+        window.close()
+
+    def test_sync_rows_stops_on_parent_cycle_outside_cards(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        server = "http://127.0.0.1:1"
+        rows = [
+            widget.DisplayRow(
+                widget.SessionState(server, "child", parent_id="b"), 1
+            ),
+            widget.DisplayRow(widget.SessionState(server, "b", parent_id="c"), 2),
+            widget.DisplayRow(widget.SessionState(server, "c", parent_id="b"), 3),
+        ]
+        with mock.patch.object(window, "_resize_for_cards"), mock.patch.object(
+            window.status_label, "setVisible"
+        ), mock.patch.object(window.status_label, "setText"):
+            finished, outcome = self.run_with_timeout(window.sync_rows, rows)
+
+        self.assertTrue(finished, "parent cycle kept sync_rows from returning")
+        self.assertEqual(outcome, [widget.KeyReconciliation((), (), ())])
+        self.assertEqual(window.cards, {})
+        window.close()
+
+    def test_active_descendants_sorted_by_depth_and_id(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        server = "http://127.0.0.1:1"
+        window.store.bootstrap(
+            server,
+            [
+                {"id": "root", "title": "Root", "location": {"directory": "C:/p"}},
+                {"id": "z_child", "parentID": "root", "title": "Z"},
+                {"id": "a_child", "parentID": "root", "title": "A"},
+                {"id": "grand", "parentID": "a_child", "title": "Grand"},
+            ],
+            {"z_child", "a_child", "grand"},
+            {},
+            {},
+        )
+
+        rows = window.dropdown_rows(window.store.get(server, "root"))
+
+        self.assertEqual(
+            [row.session_id for row in rows], ["a_child", "z_child", "grand"]
+        )
+        window.close()
+
+    def test_resize_keeps_window_bottom_unless_dragging(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        server = "http://127.0.0.1:1"
+        window.store.bootstrap(
+            server,
+            [
+                {"id": "root", "title": "Root", "location": {"directory": "C:/p"}},
+                {"id": "child", "parentID": "root", "title": "Busy"},
+            ],
+            {"child"},
+            {},
+            {},
+        )
+        window.tui_roots = [widget.TuiRegistration("tui_1", 10, "C:/p", "root")]
+        rows = window.store.visible_rows(window.tui_roots)
+        key = (server, "root")
+
+        with mock.patch.object(widget, "get_work_area", return_value=(0, 0, 1920, 1000)):
+            window.sync_rows(rows)
+            bottom = window.y() + window.height()
+            window.expanded_keys.add(key)
+            window.sync_rows(rows)
+            self.assertEqual(window.y() + window.height(), bottom)
+
+            window.move(400, 300)
+            window.sync_rows(rows)
+            self.assertEqual((window.x(), window.y()), (400, 300))
+
+            window.drag.dragged = True
+            window.expanded_keys.discard(key)
+            window.sync_rows(rows)
+            self.assertEqual(window.y(), 300)
+            window.drag.dragged = False
+        window.close()
+
+    def test_child_target_follows_its_card_across_roots(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        server = "http://127.0.0.1:1"
+        window.store.bootstrap(
+            server,
+            [
+                {"id": "r1", "title": "R1", "location": {"directory": "C:/one"}},
+                {"id": "r2", "title": "R2", "location": {"directory": "C:/two"}},
+                {"id": "child", "parentID": "r1", "title": "Child"},
+            ],
+            {"child"},
+            {},
+            {},
+        )
+        window.tui_roots = [
+            widget.TuiRegistration("t1", 10, "C:/one", "r1"),
+            widget.TuiRegistration("t2", 11, "C:/two", "r2"),
+        ]
+        window.expanded_keys.add((server, "r1"))
+        window.expanded_keys.add((server, "r2"))
+        child_key = (server, "child")
+
+        def owners() -> dict[tuple[str, str], tuple[str, str]]:
+            return {
+                target.key: target.parent_key
+                for target in window.drag_targets.values()
+                if isinstance(target, widget.SessionChildCard)
+            }
+
+        window._render()
+        self.assertEqual(set(window.cards), {(server, "r1"), (server, "r2")})
+        self.assertEqual(owners()[child_key], (server, "r1"))
+
+        window.store.get(server, "child").parent_id = "r2"
+        window._render()
+
+        self.assertEqual(owners()[child_key], (server, "r2"))
+        window.close()
+
+    def test_expansion_survives_render(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        server = "http://127.0.0.1:1"
+        window.store.bootstrap(
+            server,
+            [
+                {"id": "root", "title": "Root", "location": {"directory": "C:/p"}},
+                {"id": "child", "parentID": "root", "title": "Busy"},
+            ],
+            {"child"},
+            {},
+            {},
+        )
+        window.tui_roots = [widget.TuiRegistration("t1", 10, "C:/p", "root")]
+        window.sync_rows(window.store.visible_rows(window.tui_roots))
+        key = (server, "root")
+        card = window.cards[key]
+
+        window.eventFilter(card.chevron, self.mouse_release())
+        child_keys = {
+            target.key
+            for target in window.drag_targets.values()
+            if isinstance(target, widget.SessionChildCard)
+        }
+        window._render()
+
+        self.assertIn(key, window.expanded_keys)
+        self.assertEqual(card.height(), widget.CARD_HEIGHT + widget.DROPDOWN_ROW_HEIGHT)
+        self.assertEqual(child_keys, {(server, "child")})
+        self.assertEqual(
+            {
+                target.key
+                for target in window.drag_targets.values()
+                if isinstance(target, widget.SessionChildCard)
+            },
+            child_keys,
+        )
+        window.close()
+
+    def test_current_tui_child_is_not_duplicated_in_parent_dropdown(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        server = "http://127.0.0.1:1"
+        window.store.bootstrap(
+            server,
+            [
+                {"id": "root", "title": "Root", "location": {"directory": "C:/p"}},
+                {"id": "child", "parentID": "root", "title": "Idle child"},
+            ],
+            set(),
+            {},
+            {},
+        )
+        window.tui_roots = [widget.TuiRegistration("t1", 10, "C:/p", "child")]
+        window.expanded_keys.add((server, "root"))
+
+        window.sync_rows(window.store.visible_rows(window.tui_roots))
+
+        self.assertIn((server, "child"), window.cards)
+        self.assertEqual(window.cards[(server, "root")].child_widgets, [])
         window.close()
 
     def test_sync_rows_reuses_cards_by_session_key(self) -> None:
