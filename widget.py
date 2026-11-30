@@ -1641,6 +1641,7 @@ class AuroraWindow(QWidget):
         self.hover_key: tuple[str, str] | None = None
         self.positioned = False
         self.connection_message = "Discovering OpenCode…"
+        self.connection_sticky: str = ""
         self.cards: dict[tuple[str, str], SessionCard] = {}
         self.card_order: tuple[tuple[str, str], ...] = ()
         self.last_row_count = -1
@@ -1790,22 +1791,27 @@ class AuroraWindow(QWidget):
                 if kind == "services":
                     endpoints = payload
                     if not endpoints:
-                        self.connection_message = "OpenCode service not found"
+                        self.connection_sticky = "OpenCode service not found"
                     else:
-                        self.connection_message = ""
+                        self.connection_sticky = ""
                         for endpoint in endpoints:
                             self._start_worker(endpoint)
+                    self.connection_message = self.connection_sticky
                 elif kind == "tuis":
                     self.tui_roots = list(payload)
-                    self.connection_message = "" if payload else "Plugin not loaded in any TUI"
+                    self.connection_sticky = (
+                        "" if payload else "Plugin not loaded in any TUI"
+                    )
+                    self.connection_message = self.connection_sticky
                 elif kind == "tuis_error":
-                    self.connection_message = "Reconnecting…"
+                    self.connection_sticky = "Reconnecting…"
+                    self.connection_message = self.connection_sticky
                 elif kind == "bootstrap":
                     sessions, active_ids, messages, permissions = payload
                     self.store.bootstrap(
                         server_url, sessions, active_ids, messages, permissions
                     )
-                    self.connection_message = ""
+                    self.connection_message = self.connection_sticky
                 elif kind == "event":
                     signals = self.store.apply_event(server_url, payload)
                     if signals:

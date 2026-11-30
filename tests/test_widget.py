@@ -795,6 +795,63 @@ class NavigationThreadingTests(unittest.TestCase):
         self.assertEqual(self.window.tui_roots, known)
         self.assertEqual(self.window.connection_message, "Reconnecting…")
 
+    def test_tuis_error_then_bootstrap_keeps_reconnecting_message(self) -> None:
+        known = [
+            widget.TuiRegistration("tui_a", 10, r"F:\Projects\Alpha", "ses_child")
+        ]
+        self.window.tui_roots = list(known)
+        self.window.events.put(("tuis_error", self.server, None))
+        self.window.events.put(("bootstrap", self.server, ([], set(), {}, {})))
+        with mock.patch.object(self.window, "_render"):
+            self.window._drain_events()
+        self.assertEqual(self.window.connection_message, "Reconnecting…")
+        self.assertEqual(self.window.tui_roots, known)
+
+    def test_empty_tuis_then_bootstrap_keeps_plugin_message(self) -> None:
+        self.window.events.put(("tuis", self.server, []))
+        self.window.events.put(("bootstrap", self.server, ([], set(), {}, {})))
+        with mock.patch.object(self.window, "_render"):
+            self.window._drain_events()
+        self.assertEqual(
+            self.window.connection_message, "Plugin not loaded in any TUI"
+        )
+
+    def test_successful_tuis_then_bootstrap_clears_message(self) -> None:
+        tuis = [
+            widget.TuiRegistration("tui_a", 10, r"F:\Projects\Alpha", "ses_child")
+        ]
+        self.window.connection_message = "Reconnecting…"
+        self.window.events.put(("tuis", self.server, tuis))
+        self.window.events.put(("bootstrap", self.server, ([], set(), {}, {})))
+        with mock.patch.object(self.window, "_render"):
+            self.window._drain_events()
+        self.assertEqual(self.window.connection_message, "")
+
+    def test_worker_emits_tuis_error_when_list_tuis_fails(self) -> None:
+        import queue
+        import threading
+
+        output: queue.Queue[tuple[str, str, object]] = queue.Queue()
+        stop = threading.Event()
+        client = mock.MagicMock()
+        client.list_tuis.side_effect = RuntimeError("rpc down")
+
+        def bootstrap(*_args, **_kwargs):
+            stop.set()
+            return [], set(), {}, {}
+
+        client.bootstrap.side_effect = bootstrap
+        with mock.patch.object(widget, "OpenCodeClient", return_value=client):
+            worker = widget.EventWorker(
+                widget.ServiceEndpoint(self.server, "secret"), output, stop
+            )
+            worker.run()
+
+        events = [output.get_nowait() for _ in range(2)]
+        self.assertEqual([event[0] for event in events], ["tuis_error", "bootstrap"])
+        self.assertIsNone(events[0][2])
+        client.bootstrap.assert_called_once_with()
+
     def test_worker_uses_snapshot_without_touching_store_or_clients(self) -> None:
         snapshot = self._captured_snapshot()
         client = mock.Mock()
