@@ -1889,7 +1889,11 @@ class NavigationThreadingTests(unittest.TestCase):
         self.assertEqual(choose.call_args.args[2], 5151)
         self.assertEqual(
             self.window.events.get_nowait(),
-            ("navigation", self.server, (snapshot, 5151, 99, "")),
+            (
+                "navigation",
+                self.server,
+                (dataclasses.replace(snapshot, tui_pid=5151), 5151, 99, ""),
+            ),
         )
 
     def test_worker_falls_back_with_last_known_pid_when_selected_tui_disappeared(self) -> None:
@@ -1909,8 +1913,10 @@ class NavigationThreadingTests(unittest.TestCase):
             self.window._navigate_to_session(snapshot)
 
         client.select_session.assert_not_called()
-        choose.assert_called_once()
-        self.assertEqual(choose.call_args.args[2], 4242)
+        # The fresh same-directory registration is inspected before the last
+        # known PID; both must be checked when neither exposes a visible window.
+        choose.assert_any_call([], [], 4242)
+        self.assertEqual(choose.call_count, 2)
         _, _, payload = self.window.events.get_nowait()
         _, tui_pid, hwnd, message = payload
         self.assertEqual(tui_pid, 4242)
@@ -1960,24 +1966,58 @@ class NavigationThreadingTests(unittest.TestCase):
         create_process.assert_not_called()
         shell_execute.assert_not_called()
 
-    def test_worker_rejects_empty_tui_id_without_false_success(self) -> None:
+    def test_worker_routes_empty_tui_id_through_visible_same_directory_tui(self) -> None:
         snapshot = self._captured_snapshot(tui_id="", tui_pid=None)
         client = mock.Mock()
         client.list_tuis.return_value = [
-            widget.TuiRegistration("tui_a", 4242, r"F:\Projects\Alpha", "ses_root")
+            widget.TuiRegistration(
+                "tui_visible", 4242, r"F:\Projects\Alpha", "ses_root", self.server
+            )
         ]
         snapshot = dataclasses.replace(snapshot, client=client)
+        processes = [
+            widget.ProcessInfo(4242, 30, "opencode.exe", ""),
+            widget.ProcessInfo(30, 1, "WindowsTerminal.exe", ""),
+        ]
+        windows = [widget.WindowInfo(99, 30, "Alpha - Windows Terminal")]
         with (
-            mock.patch.object(widget, "list_processes", return_value=[]),
-            mock.patch.object(widget, "list_windows", return_value=[]),
-            mock.patch.object(
-                widget, "choose_terminal_window", wraps=widget.choose_terminal_window
-            ) as choose,
+            mock.patch.object(widget, "list_processes", return_value=processes),
+            mock.patch.object(widget, "list_windows", return_value=windows),
+            self._forbid_process_creation(),
+        ):
+            self.window._navigate_to_session(snapshot)
+
+        client.select_session.assert_called_once_with(
+            "tui_visible", "ses_child", snapshot.request_id
+        )
+        _, _, payload = self.window.events.get_nowait()
+        routed, tui_pid, hwnd, message = payload
+        self.assertEqual(message, "")
+        self.assertEqual((tui_pid, hwnd), (4242, 99))
+        self.assertEqual(routed.tui_instance_id, "tui_visible")
+        self.assertEqual(routed.tui_pid, 4242)
+
+    def test_worker_rejects_empty_tui_id_without_a_focusable_tui(self) -> None:
+        snapshot = self._captured_snapshot(tui_id="", tui_pid=None)
+        client = mock.Mock()
+        client.list_tuis.return_value = [
+            widget.TuiRegistration(
+                "tui_hidden", 11, r"F:\Projects\Alpha", "ses_root", self.server
+            )
+        ]
+        snapshot = dataclasses.replace(snapshot, client=client)
+        processes = [
+            widget.ProcessInfo(30, 1, "WindowsTerminal.exe", ""),
+        ]
+        windows = [widget.WindowInfo(99, 30, "Alpha - Windows Terminal")]
+        with (
+            mock.patch.object(widget, "list_processes", return_value=processes),
+            mock.patch.object(widget, "list_windows", return_value=windows),
+            self._forbid_process_creation(),
         ):
             self.window._navigate_to_session(snapshot)
 
         client.select_session.assert_not_called()
-        choose.assert_not_called()
         _, _, payload = self.window.events.get_nowait()
         _, tui_pid, hwnd, message = payload
         self.assertIsNone(tui_pid)
@@ -2019,6 +2059,262 @@ class NavigationThreadingTests(unittest.TestCase):
         self.assertEqual(hwnd, 0)
         self.assertEqual(message, widget.NAVIGATION_FAILURE_MESSAGE)
         self.assertNotIn("secret-prompt-text", str(payload))
+
+    def test_worker_routes_through_visible_alternative_in_same_directory(self) -> None:
+        snapshot = self._captured_snapshot(tui_id="tui_hidden", tui_pid=11)
+        client = mock.Mock()
+        client.list_tuis.return_value = [
+            widget.TuiRegistration(
+                "tui_hidden", 11, r"F:\Projects\Alpha", "ses_root", self.server
+            ),
+            widget.TuiRegistration(
+                "tui_otherdir", 19, r"F:\Projects\Beta", "ses_other", self.server
+            ),
+            widget.TuiRegistration(
+                "tui_visible", 20, "f:\\projects\\alpha\\", "ses_other", self.server
+            ),
+        ]
+        snapshot = dataclasses.replace(snapshot, client=client)
+        processes = [
+            widget.ProcessInfo(19, 31, "opencode.exe", ""),
+            widget.ProcessInfo(20, 30, "opencode.exe", ""),
+            widget.ProcessInfo(30, 1, "WindowsTerminal.exe", ""),
+            widget.ProcessInfo(31, 1, "WindowsTerminal.exe", ""),
+        ]
+        # Window titles are deliberately misleading: only the process ancestry
+        # and normalized registration directory may decide the route.
+        windows = [
+            widget.WindowInfo(77, 31, "Alpha - Windows Terminal"),
+            widget.WindowInfo(99, 30, "Beta - Windows Terminal"),
+        ]
+        with (
+            mock.patch.object(
+                widget, "list_processes", return_value=processes
+            ) as list_processes,
+            mock.patch.object(
+                widget, "list_windows", return_value=windows
+            ) as list_windows,
+            self._forbid_process_creation(),
+        ):
+            self.window._navigate_to_session(snapshot)
+
+        list_processes.assert_called_once_with()
+        list_windows.assert_called_once_with()
+        client.select_session.assert_called_once_with(
+            "tui_visible", "ses_child", snapshot.request_id
+        )
+        _, server, payload = self.window.events.get_nowait()
+        routed, tui_pid, hwnd, message = payload
+        self.assertEqual(server, self.server)
+        self.assertEqual(message, "")
+        self.assertEqual((tui_pid, hwnd), (20, 99))
+        self.assertIsInstance(routed, widget.NavigationSnapshot)
+        self.assertEqual(routed.tui_instance_id, "tui_visible")
+        self.assertEqual(routed.tui_pid, 20)
+        self.assertIsNot(routed, snapshot)
+        self.assertEqual(snapshot.tui_instance_id, "tui_hidden")
+        self.assertEqual(snapshot.tui_pid, 11)
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            routed.request_id = "override"
+
+    def test_worker_orders_focusable_alternatives_by_pid_then_instance_id(self) -> None:
+        snapshot = self._captured_snapshot(tui_id="tui_hidden", tui_pid=11)
+        client = mock.Mock()
+        client.list_tuis.return_value = [
+            widget.TuiRegistration(
+                "tui_hidden", 11, r"F:\Projects\Alpha", "ses_root", self.server
+            ),
+            widget.TuiRegistration(
+                "tui_z", 20, r"F:\Projects\Alpha", "s1", self.server
+            ),
+            widget.TuiRegistration(
+                "tui_later", 25, r"F:\Projects\Alpha", "s2", self.server
+            ),
+            widget.TuiRegistration(
+                "tui_a", 20, r"F:\Projects\Alpha", "s3", self.server
+            ),
+        ]
+        snapshot = dataclasses.replace(snapshot, client=client)
+        processes = [
+            widget.ProcessInfo(20, 30, "opencode.exe", ""),
+            widget.ProcessInfo(25, 31, "opencode.exe", ""),
+            widget.ProcessInfo(30, 1, "WindowsTerminal.exe", ""),
+            widget.ProcessInfo(31, 1, "WindowsTerminal.exe", ""),
+        ]
+        windows = [
+            widget.WindowInfo(99, 30, "Terminal"),
+            widget.WindowInfo(77, 31, "Terminal"),
+        ]
+        with (
+            mock.patch.object(widget, "list_processes", return_value=processes),
+            mock.patch.object(widget, "list_windows", return_value=windows),
+        ):
+            self.window._navigate_to_session(snapshot)
+
+        client.select_session.assert_called_once_with(
+            "tui_a", "ses_child", snapshot.request_id
+        )
+        _, _, (routed, tui_pid, hwnd, message) = self.window.events.get_nowait()
+        self.assertEqual(message, "")
+        self.assertEqual((routed.tui_instance_id, tui_pid, hwnd), ("tui_a", 20, 99))
+
+    def test_worker_preserves_an_exact_visible_selected_tui(self) -> None:
+        snapshot = self._captured_snapshot(tui_id="tui_exact", tui_pid=5151)
+        client = mock.Mock()
+        client.list_tuis.return_value = [
+            widget.TuiRegistration(
+                "tui_exact", 5151, r"F:\Projects\Alpha", "ses_child", self.server
+            ),
+            widget.TuiRegistration(
+                "tui_alternative", 20, r"F:\Projects\Alpha", "ses_root", self.server
+            ),
+        ]
+        snapshot = dataclasses.replace(snapshot, client=client)
+        processes = [
+            widget.ProcessInfo(5151, 30, "opencode.exe", ""),
+            widget.ProcessInfo(20, 31, "opencode.exe", ""),
+            widget.ProcessInfo(30, 1, "WindowsTerminal.exe", ""),
+            widget.ProcessInfo(31, 1, "WindowsTerminal.exe", ""),
+        ]
+        windows = [
+            widget.WindowInfo(99, 30, "Exact terminal"),
+            widget.WindowInfo(77, 31, "Alternative terminal"),
+        ]
+        with (
+            mock.patch.object(
+                widget, "list_processes", return_value=processes
+            ) as list_processes,
+            mock.patch.object(
+                widget, "list_windows", return_value=windows
+            ) as list_windows,
+        ):
+            self.window._navigate_to_session(snapshot)
+
+        list_processes.assert_called_once_with()
+        list_windows.assert_called_once_with()
+        client.select_session.assert_not_called()
+        _, _, (routed, tui_pid, hwnd, message) = self.window.events.get_nowait()
+        self.assertEqual(message, "")
+        self.assertEqual((routed.tui_instance_id, tui_pid, hwnd), ("tui_exact", 5151, 99))
+
+    def test_worker_rejects_unfocusable_selection_without_wrong_directory_fallback(
+        self,
+    ) -> None:
+        snapshot = self._captured_snapshot(tui_id="tui_hidden", tui_pid=11)
+        client = mock.Mock()
+        client.list_tuis.return_value = [
+            widget.TuiRegistration(
+                "tui_hidden", 11, r"F:\Projects\Alpha", "ses_root", self.server
+            ),
+            widget.TuiRegistration(
+                "tui_otherdir", 19, r"F:\Projects\Beta", "ses_other", self.server
+            ),
+        ]
+        snapshot = dataclasses.replace(snapshot, client=client)
+        processes = [
+            widget.ProcessInfo(19, 31, "opencode.exe", ""),
+            widget.ProcessInfo(31, 1, "WindowsTerminal.exe", ""),
+        ]
+        windows = [widget.WindowInfo(77, 31, "Alpha - Windows Terminal")]
+        with (
+            mock.patch.object(widget, "list_processes", return_value=processes),
+            mock.patch.object(widget, "list_windows", return_value=windows),
+            self._forbid_process_creation(),
+        ):
+            self.window._navigate_to_session(snapshot)
+
+        client.select_session.assert_not_called()
+        _, _, payload = self.window.events.get_nowait()
+        routed, tui_pid, hwnd, message = payload
+        self.assertEqual(message, widget.NAVIGATION_FAILURE_MESSAGE)
+        self.assertEqual((tui_pid, hwnd), (11, 0))
+        self.assertEqual(routed.tui_instance_id, "tui_hidden")
+
+        self.window.tui_roots = [
+            widget.TuiRegistration(
+                "tui_hidden", 11, r"F:\Projects\Alpha", "ses_child", self.server
+            )
+        ]
+        with mock.patch.object(self.window, "_show_transient") as show:
+            self.window._apply_navigation(*payload)
+        show.assert_called_once_with(widget.NAVIGATION_FAILURE_MESSAGE)
+        self.assertEqual(
+            self.window.tui_roots[0].current_session_id, "ses_child"
+        )
+
+    def _route_to_root_snapshot(self, *, tui_id: str, tui_pid: int) -> Any:
+        snapshot = self._captured_snapshot(tui_id=tui_id, tui_pid=tui_pid)
+        return dataclasses.replace(
+            snapshot,
+            session_id="ses_root",
+            root_session_id="ses_root",
+            title="Root session",
+        )
+
+    def test_apply_navigation_updates_routed_root_before_render(self) -> None:
+        self.window.tui_roots = [
+            widget.TuiRegistration(
+                "tui_a", 999, r"F:\Projects\Alpha", "ses_child", self.server
+            ),
+            widget.TuiRegistration(
+                "tui_other", 12, r"F:\Projects\Beta", "ses_root", self.other_server
+            ),
+        ]
+        snapshot = self._route_to_root_snapshot(tui_id="tui_a", tui_pid=10)
+        with (
+            mock.patch.object(widget, "activate_window", return_value=True) as activate,
+            mock.patch.object(self.window, "_show_transient") as show,
+            mock.patch.object(self.window, "_render") as render,
+        ):
+            self.window._apply_navigation(snapshot, 10, 99, "")
+
+        activate.assert_called_once_with(99)
+        show.assert_called_once_with(widget.NAVIGATION_SUCCESS_MESSAGE)
+        render.assert_not_called()
+        routed = next(
+            item for item in self.window.tui_roots if item.tui_instance_id == "tui_a"
+        )
+        self.assertEqual((routed.current_session_id, routed.pid), ("ses_root", 10))
+        other = next(
+            item for item in self.window.tui_roots if item.tui_instance_id == "tui_other"
+        )
+        self.assertEqual((other.current_session_id, other.pid), ("ses_root", 12))
+
+        self.window._render()
+        self.assertIn((self.server, "ses_root"), self.window.cards)
+        self.assertNotIn((self.server, "ses_child"), self.window.cards)
+
+    def test_apply_navigation_failure_never_mutates_roots(self) -> None:
+        self.window.tui_roots = [
+            widget.TuiRegistration(
+                "tui_a", 999, r"F:\Projects\Alpha", "ses_child", self.server
+            )
+        ]
+        snapshot = self._route_to_root_snapshot(tui_id="tui_a", tui_pid=10)
+        before = list(self.window.tui_roots)
+        with mock.patch.object(self.window, "_show_transient") as show:
+            self.window._apply_navigation(
+                snapshot, 10, 99, widget.NAVIGATION_FAILURE_MESSAGE
+            )
+        show.assert_called_once_with(widget.NAVIGATION_FAILURE_MESSAGE)
+        self.assertEqual(self.window.tui_roots, before)
+
+    def test_apply_navigation_keeps_acknowledged_route_when_focus_fails(self) -> None:
+        self.window.tui_roots = [
+            widget.TuiRegistration(
+                "tui_a", 999, r"F:\Projects\Alpha", "ses_child", self.server
+            )
+        ]
+        snapshot = self._route_to_root_snapshot(tui_id="tui_a", tui_pid=10)
+        with (
+            mock.patch.object(widget, "activate_window", return_value=False),
+            mock.patch.object(self.window, "_show_transient") as show,
+        ):
+            self.window._apply_navigation(snapshot, 10, 99, "")
+
+        show.assert_called_once_with(widget.NAVIGATION_FAILURE_MESSAGE)
+        routed = self.window.tui_roots[0]
+        self.assertEqual((routed.current_session_id, routed.pid), ("ses_root", 10))
 
     def test_apply_navigation_only_activates_the_queued_hwnd(self) -> None:
         snapshot = self._captured_snapshot()

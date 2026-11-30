@@ -12,6 +12,7 @@ import argparse
 import base64
 import ctypes
 from ctypes import wintypes
+import dataclasses
 from dataclasses import dataclass, field
 import json
 import os
@@ -59,6 +60,9 @@ except ImportError:  # pragma: no cover - keeps non-Windows test imports useful
 
 
 APP_NAME = "OpenCode Widget"
+HEADER_TITLE = "OpenCode"
+EXPAND_AGENTS_LABEL = "Развернуть активных агентов"
+COLLAPSE_AGENTS_LABEL = "Свернуть активных агентов"
 BACKGROUND = "#161618"
 PANEL = "#1d1d20"
 BORDER = "#34343a"
@@ -592,7 +596,10 @@ class SessionStore:
             depth = self._descendant_depth(state, root.session_id)
             if not depth:
                 continue
-            if state.status == "idle" and state.session_id not in current:
+            if (
+                state.status in {"idle", "completed"}
+                and state.session_id not in current
+            ):
                 continue
             result.append(DisplayRow(state, depth))
         result.sort(key=lambda row: (row.depth, row.session_id))
@@ -1169,6 +1176,44 @@ def choose_terminal_window(
     return None
 
 
+WindowResolver = Callable[[int], "WindowInfo | None"]
+
+
+def choose_focusable_registration(
+    registrations: Iterable[TuiRegistration],
+    resolve_window: WindowResolver,
+    *,
+    directory: str,
+    server_url: str = "",
+) -> tuple[TuiRegistration, WindowInfo] | None:
+    """Pick the first focusable TUI in the same normalized project directory.
+
+    The caller enumerates processes and windows once and supplies a cached
+    resolver, so this only decides which already-known registration can be
+    brought to the foreground. Window titles are never used as a fallback.
+    """
+
+    normalized = _normalized_windows_path(directory) if directory else ""
+    candidates = [
+        registration
+        for registration in registrations
+        if normalized
+        and _normalized_windows_path(registration.directory) == normalized
+        and (
+            not registration.server_url
+            or not server_url
+            or registration.server_url == server_url
+        )
+    ]
+    for registration in sorted(
+        candidates, key=lambda item: (item.pid, item.tui_instance_id)
+    ):
+        window = resolve_window(registration.pid)
+        if window is not None:
+            return registration, window
+    return None
+
+
 def list_windows() -> list[WindowInfo]:
     if os.name != "nt":
         return []
@@ -1654,6 +1699,7 @@ class SessionCard(QFrame):
         self.setFixedHeight(CARD_HEIGHT)
         self.setCursor(Qt.PointingHandCursor)
         self.child_widgets: list[QFrame] = []
+        self.child_targets: list[QWidget] = []
         self.child_timer_labels: list[QLabel] = []
         self._children_signature: tuple[tuple[str, str, str], ...] | None = None
 
@@ -1685,11 +1731,19 @@ class SessionCard(QFrame):
         self.timer_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         layout.addWidget(self.timer_label, 0)
 
-        self.chevron = SvgIcon("chevron-down", AURORA_MUTED, 14, self.header_frame)
+        # A 28x28 hit target owns the click; the SVG itself is transparent to
+        # mouse events so the whole square behaves like the header buttons.
+        self.chevron = QFrame(self.header_frame)
+        self.chevron.setFixedSize(28, 28)
         self.chevron.setCursor(Qt.PointingHandCursor)
+        chevron_layout = QHBoxLayout(self.chevron)
+        chevron_layout.setContentsMargins(0, 0, 0, 0)
+        self.chevron_icon = SvgIcon("chevron-down", AURORA_MUTED, 14, self.chevron)
+        self.chevron_icon.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        chevron_layout.addWidget(self.chevron_icon, 0, Qt.AlignCenter)
         layout.addWidget(self.chevron, 0, Qt.AlignVCenter)
-        app.button_targets[self.chevron] = self.toggle_children
         self.chevron.installEventFilter(app)
+        self._sync_chevron(False)
 
         self.targets = (
             self,
@@ -1706,6 +1760,19 @@ class SessionCard(QFrame):
 
         self.update(row, time.time(), 0)
 
+    def _sync_chevron(self, rows_available: bool) -> None:
+        expanded = self.key in self.app.expanded_keys
+        self.chevron_icon.set_icon("chevron-up" if expanded else "chevron-down")
+        label = COLLAPSE_AGENTS_LABEL if expanded else EXPAND_AGENTS_LABEL
+        self.chevron.setToolTip(label)
+        self.chevron.setAccessibleName(label)
+        if rows_available or expanded:
+            self.app.button_targets[self.chevron] = self.toggle_children
+            self.chevron.show()
+        else:
+            self.app.button_targets.pop(self.chevron, None)
+            self.chevron.hide()
+
     def sizeHint(self) -> QSize:
         height = CARD_HEIGHT + len(self.child_widgets) * DROPDOWN_ROW_HEIGHT
         return QSize(self.app.WIDTH - 8, height)
@@ -1720,6 +1787,7 @@ class SessionCard(QFrame):
         return ""
 
     def update_children(self, rows: list[DisplayRow]) -> None:
+        self._sync_chevron(bool(rows))
         effective = rows if self.key in self.app.expanded_keys else []
         signature = tuple(
             (row.session_id, row.state.status, row.state.title) for row in effective
@@ -1732,18 +1800,21 @@ class SessionCard(QFrame):
                 zip(self.child_timer_labels, effective)
             ):
                 label.setText(self._timer_text(row.state))
-                target = self.app.drag_targets.get(self.child_widgets[index])
-                if isinstance(target, SessionChildCard):
-                    target.row = row
+                for target_widget in self.child_targets[index * 4 : index * 4 + 4]:
+                    target = self.app.drag_targets.get(target_widget)
+                    if isinstance(target, SessionChildCard):
+                        target.row = row
             return
 
         layout = self.layout()
         for widget in self.child_widgets:
             layout.removeWidget(widget)
-            self.app.unregister_card_target(widget)
+            for target_widget in self.child_targets_by_row(widget):
+                self.app.unregister_card_target(target_widget)
             widget.setParent(None)
             widget.deleteLater()
         self.child_widgets = []
+        self.child_targets = []
         self.child_timer_labels = []
 
         for row in effective:
@@ -1768,14 +1839,19 @@ class SessionCard(QFrame):
             self.child_widgets.append(child)
             self.child_timer_labels.append(timer_label)
             child_key = (row.state.server_url, row.session_id)
-            self.app.register_card_target(
-                child, SessionChildCard(row, child_key, self.key)
-            )
+            card_target = SessionChildCard(row, child_key, self.key)
+            for target_widget in self.child_targets_by_row(child):
+                self.app.register_card_target(target_widget, card_target)
+                self.child_targets.append(target_widget)
 
         self._children_signature = signature
         self.setFixedHeight(
             CARD_HEIGHT + len(self.child_widgets) * DROPDOWN_ROW_HEIGHT
         )
+
+    @staticmethod
+    def child_targets_by_row(child: QFrame) -> list[QWidget]:
+        return [child, *child.findChildren(QWidget)]
 
     def toggle_children(self) -> None:
         if self.key in self.app.expanded_keys:
@@ -1786,7 +1862,7 @@ class SessionCard(QFrame):
             rows = self.app.dropdown_rows(self.row.state)
         self.update_children(rows)
         if self.key in self.app.cards:
-            self.app._resize_for_cards(self.app.transient_message)
+            self.app._resize_for_cards()
 
     def update(  # type: ignore[override]
         self,
@@ -1843,11 +1919,13 @@ class SessionCard(QFrame):
         return None
 
     def destroy(self) -> None:
-        for widget in self.child_widgets:
+        for widget in self.child_targets:
             self.app.unregister_card_target(widget)
         for widget in self.targets:
             self.app.unregister_card_target(widget)
-        self.app.button_targets.pop(self.chevron, None)
+        for widget in (self.chevron, self.chevron_icon):
+            self.app.unregister_card_target(widget)
+            self.app.button_targets.pop(widget, None)
         self.setParent(None)
         self.deleteLater()
 
@@ -1948,7 +2026,7 @@ class AuroraWindow(QWidget):
         header_layout.setContentsMargins(8, 4, 6, 4)
         header_layout.setSpacing(6)
         self.logo_icon = SvgIcon("logo-flow", AURORA_TEAL, 18, self.header)
-        self.title_label = QLabel("OpenCode", self.header)
+        self.title_label = QLabel(HEADER_TITLE, self.header)
         header_layout.addWidget(self.logo_icon)
         header_layout.addWidget(self.title_label)
         header_layout.addStretch(1)
@@ -2075,24 +2153,35 @@ class AuroraWindow(QWidget):
                 card.parent_key if isinstance(card, SessionChildCard) else card.key
             )
             self._unhover(hover_key)
+        if card is None:
+            # Only header/logo/title targets own the shared drag tracker.
+            if kind == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
+                x, y = _global_position(event)
+                self.drag.press(x, y, self.x(), self.y())
+                return True
+            if kind == QEvent.MouseMove and event.buttons() & Qt.LeftButton:
+                x, y = _global_position(event)
+                if self.drag.move(x, y):
+                    left, top = self.drag.window_position(x, y)
+                    self.move(left, top)
+                return True
+            if kind == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton:
+                return True
+            return super().eventFilter(obj, event)
+
+        # Card targets are click/hover only. They never start a drag and never
+        # consult a stale drag.dragged left over from a previous header drag.
         if kind == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
-            x, y = _global_position(event)
-            self.drag.press(x, y, self.x(), self.y())
             return True
         if kind == QEvent.MouseMove and event.buttons() & Qt.LeftButton:
-            x, y = _global_position(event)
-            if self.drag.move(x, y):
-                left, top = self.drag.window_position(x, y)
-                self.move(left, top)
             return True
         if kind == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton:
-            if card is not None and not self.drag.dragged:
-                selected = self._clicked_tui(card)
-                self.focus_session(
-                    card.row.state,
-                    tui_id=selected.tui_instance_id if selected else "",
-                    tui_pid=selected.pid if selected else None,
-                )
+            selected = self._clicked_tui(card)
+            self.focus_session(
+                card.row.state,
+                tui_id=selected.tui_instance_id if selected else "",
+                tui_pid=selected.pid if selected else None,
+            )
             return True
         return super().eventFilter(obj, event)
 
@@ -2291,6 +2380,22 @@ class AuroraWindow(QWidget):
             }
             for key in card_keys
         }
+        previous_card_keys = set(self.card_order)
+        for row in rows:
+            key = (row.state.server_url, row.session_id)
+            if key in card_keys or key not in previous_card_keys:
+                continue
+            if row.state.status in {"idle", "completed"}:
+                continue
+            parent_key = (
+                (row.state.server_url, row.state.parent_id)
+                if row.state.parent_id
+                else None
+            )
+            if parent_key in card_keys and key in dropdown_by_key[parent_key]:
+                # A live child that was just demoted out of a TUI card must stay
+                # discoverable inside its parent's dropdown.
+                self.expanded_keys.add(parent_key)
         for row in rows:
             key = (row.state.server_url, row.session_id)
             if key in card_keys:
@@ -2345,22 +2450,31 @@ class AuroraWindow(QWidget):
         )
         if not card_rows and not message:
             message = "No active sessions"
-        self.status_label.setVisible(bool(message))
-        self.status_label.setText(message)
+        self._display_message(message, bool(card_rows))
 
-        self._resize_for_cards(message if card_rows else "")
+        self._resize_for_cards()
         self.last_row_count = len(card_rows)
         return reconciliation
 
+    def _display_message(self, message: str, card_rows: bool) -> None:
+        """Keep transient text in the header while cards own the status row."""
+        if card_rows and self.transient_message:
+            self.title_label.setText(self.transient_message)
+            self.status_label.setVisible(False)
+            return
+        self.title_label.setText(HEADER_TITLE)
+        self.status_label.setVisible(bool(message))
+        self.status_label.setText(message)
+
     def _resize_for_cards(self, message: str = "") -> None:
+        # ``message`` is retained for callers that predate the header transient;
+        # status text never changes height while cards are visible.
         heights = [
             self.cards[key].height()
             for key in self.card_order[:12]
             if key in self.cards
         ]
         height = self.HEADER_HEIGHT + sum(heights) + 2
-        if message and heights:
-            height += 30
         _left, work_top, right, work_bottom = get_work_area()
         height = max(
             self.HEADER_HEIGHT + 16, min(height, work_bottom - work_top - 16)
@@ -2454,22 +2568,21 @@ class AuroraWindow(QWidget):
             root = parent
         return root
 
-    @staticmethod
-    def _focus_window(tui_pid: int | None) -> int:
-        if tui_pid is None:
-            return 0
-        window = choose_terminal_window(list_processes(), list_windows(), tui_pid)
-        return window.hwnd if window else 0
-
     def _queue_navigation(
-        self, snapshot: NavigationSnapshot, tui_pid: int | None, message: str
+        self,
+        snapshot: NavigationSnapshot,
+        tui_pid: int | None,
+        message: str,
+        hwnd: int | None = None,
     ) -> None:
-        try:
-            hwnd = self._focus_window(tui_pid)
-        except Exception:
-            hwnd = 0
+        # Window resolution belongs to the worker; queueing must never enumerate
+        # processes or windows a second time.
         self.events.put(
-            ("navigation", snapshot.server_url, (snapshot, tui_pid, hwnd, message))
+            (
+                "navigation",
+                snapshot.server_url,
+                (snapshot, tui_pid, hwnd or 0, message),
+            )
         )
 
     def _navigate_to_session(self, snapshot: NavigationSnapshot) -> None:
@@ -2477,43 +2590,72 @@ class AuroraWindow(QWidget):
             self._perform_navigation(snapshot)
         except Exception:
             self._queue_navigation(
-                snapshot, snapshot.tui_pid, NAVIGATION_FAILURE_MESSAGE
+                snapshot, snapshot.tui_pid, NAVIGATION_FAILURE_MESSAGE, hwnd=0
             )
 
     def _perform_navigation(self, snapshot: NavigationSnapshot) -> None:
         client = snapshot.client
         if client is None:
             self._queue_navigation(
-                snapshot, snapshot.tui_pid, NAVIGATION_FAILURE_MESSAGE
+                snapshot, snapshot.tui_pid, NAVIGATION_FAILURE_MESSAGE, hwnd=0
             )
             return
         try:
             registrations = client.list_tuis()
         except RpcError:
             self._queue_navigation(
-                snapshot, snapshot.tui_pid, NAVIGATION_FAILURE_MESSAGE
-            )
-            return
-        if not snapshot.tui_instance_id:
-            self._queue_navigation(
-                snapshot, snapshot.tui_pid, NAVIGATION_FAILURE_MESSAGE
+                snapshot, snapshot.tui_pid, NAVIGATION_FAILURE_MESSAGE, hwnd=0
             )
             return
 
-        registration = next(
+        # One process/window enumeration per attempt, shared by every decision.
+        processes = list_processes()
+        windows = list_windows()
+        resolved: dict[int, WindowInfo | None] = {}
+
+        def resolve(pid: int) -> WindowInfo | None:
+            if pid not in resolved:
+                resolved[pid] = choose_terminal_window(processes, windows, pid)
+            return resolved[pid]
+
+        route: tuple[TuiRegistration, WindowInfo] | None = None
+        selected = next(
             (
                 item
                 for item in registrations
-                if item.tui_instance_id == snapshot.tui_instance_id
+                if snapshot.tui_instance_id
+                and item.tui_instance_id == snapshot.tui_instance_id
             ),
             None,
         )
-        if registration is None:
+        if selected is not None:
+            window = resolve(selected.pid)
+            if window is not None:
+                route = (selected, window)
+        if route is None:
+            route = choose_focusable_registration(
+                registrations,
+                resolve,
+                directory=snapshot.directory,
+                server_url=snapshot.server_url,
+            )
+
+        if route is None:
+            # A last-known PID may focus an existing window, but without an
+            # acknowledged route this is never reported as a successful switch.
+            hwnd = 0
+            if snapshot.tui_pid is not None:
+                last_window = resolve(snapshot.tui_pid)
+                hwnd = last_window.hwnd if last_window else 0
             self._queue_navigation(
-                snapshot, snapshot.tui_pid, NAVIGATION_FAILURE_MESSAGE
+                snapshot,
+                snapshot.tui_pid,
+                NAVIGATION_FAILURE_MESSAGE,
+                hwnd=hwnd,
             )
             return
 
+        registration, window = route
         if registration.current_session_id != snapshot.session_id:
             try:
                 client.select_session(
@@ -2523,10 +2665,18 @@ class AuroraWindow(QWidget):
                 )
             except RpcError:
                 self._queue_navigation(
-                    snapshot, snapshot.tui_pid, NAVIGATION_FAILURE_MESSAGE
+                    snapshot,
+                    registration.pid,
+                    NAVIGATION_FAILURE_MESSAGE,
+                    hwnd=0,
                 )
                 return
-        self._queue_navigation(snapshot, registration.pid, "")
+        routed = dataclasses.replace(
+            snapshot,
+            tui_instance_id=registration.tui_instance_id,
+            tui_pid=registration.pid,
+        )
+        self._queue_navigation(routed, registration.pid, "", hwnd=window.hwnd)
 
     def _apply_navigation(
         self,
@@ -2535,22 +2685,52 @@ class AuroraWindow(QWidget):
         hwnd: int,
         message: str,
     ) -> None:
+        route_ok = not message
         activated = True
         if hwnd:
             try:
                 activated = bool(activate_window(hwnd))
             except Exception:
                 activated = False
-        success = not message and activated
+        # The ack from selectSession is authoritative for routing metadata even
+        # when the OS refuses to bring the acknowledged window to the front.
+        if route_ok:
+            self._update_routed_registration(snapshot, tui_pid)
+        success = route_ok and activated
         self._show_transient(
             NAVIGATION_SUCCESS_MESSAGE if success else NAVIGATION_FAILURE_MESSAGE
         )
+
+    def _update_routed_registration(
+        self, snapshot: NavigationSnapshot, tui_pid: int | None
+    ) -> None:
+        """Apply an acknowledged route to local roots before the next render."""
+
+        updated: list[TuiRegistration] = []
+        matched = False
+        for registration in self.tui_roots:
+            if registration.tui_instance_id == snapshot.tui_instance_id and (
+                not registration.server_url
+                or not snapshot.server_url
+                or registration.server_url == snapshot.server_url
+            ):
+                changes: dict[str, Any] = {
+                    "current_session_id": snapshot.session_id
+                }
+                if tui_pid is not None and tui_pid != registration.pid:
+                    changes["pid"] = tui_pid
+                updated.append(dataclasses.replace(registration, **changes))
+                matched = True
+            else:
+                updated.append(registration)
+        if matched:
+            self.tui_roots = updated
 
     def _show_transient(self, message: str) -> None:
         token = uuid.uuid4().hex
         self._transient_token = token
         self.transient_message = message
-        self.status_label.setText(message)
+        self._display_message(message, bool(self.card_order))
         QTimer.singleShot(2600, lambda: self._clear_transient_message(token))
 
     def _clear_transient_message(self, token: str) -> None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import io
 import os
 from pathlib import Path
@@ -25,7 +26,7 @@ from PySide6.QtCore import (  # noqa: E402
 )
 from PySide6.QtGui import QImage, QMouseEvent  # noqa: E402
 from PySide6.QtSvg import QSvgRenderer  # noqa: E402
-from PySide6.QtWidgets import QApplication, QLabel  # noqa: E402
+from PySide6.QtWidgets import QApplication, QFrame, QLabel, QWidget  # noqa: E402
 
 import widget  # noqa: E402
 
@@ -35,6 +36,7 @@ ICONS = ROOT / "assets" / "icons"
 EXPECTED_ICONS = (
     "logo-flow",
     "chevron-down",
+    "chevron-up",
     "volume-2",
     "volume-x",
     "x",
@@ -86,6 +88,28 @@ class QtTestCase(unittest.TestCase):
             QPointF(1, 1),
             QPointF(1, 1),
             Qt.LeftButton,
+            Qt.LeftButton,
+            Qt.NoModifier,
+        )
+
+    @staticmethod
+    def mouse_press(x: int, y: int) -> QMouseEvent:
+        return QMouseEvent(
+            QEvent.MouseButtonPress,
+            QPointF(x, y),
+            QPointF(x, y),
+            Qt.LeftButton,
+            Qt.LeftButton,
+            Qt.NoModifier,
+        )
+
+    @staticmethod
+    def mouse_move(x: int, y: int) -> QMouseEvent:
+        return QMouseEvent(
+            QEvent.MouseMove,
+            QPointF(x, y),
+            QPointF(x, y),
+            Qt.NoButton,
             Qt.LeftButton,
             Qt.NoModifier,
         )
@@ -233,7 +257,20 @@ class SessionCardTests(QtTestCase):
 
     def test_chevron_does_not_trigger_navigation(self) -> None:
         window = widget.AuroraWindow(autostart=False)
-        card = widget.SessionCard(window, self.make_row("ses_root"))
+        server = "http://127.0.0.1:1"
+        window.store.bootstrap(
+            server,
+            [
+                {"id": "ses_root", "title": "Root", "location": {"directory": "C:/p"}},
+                {"id": "ses_child", "parentID": "ses_root", "title": "Child"},
+            ],
+            {"ses_child"},
+            {},
+            {},
+        )
+        row = widget.DisplayRow(window.store.get(server, "ses_root"), 0)
+        card = widget.SessionCard(window, row)
+        card.update_children(window.dropdown_rows(row.state))
         self.assertIn(card.chevron, window.button_targets)
 
         with mock.patch.object(window, "focus_session") as focus:
@@ -438,15 +475,22 @@ class SessionCardTests(QtTestCase):
         card = widget.SessionCard(window, row)
         window.cards[card.key] = card
         window.card_order = (card.key,)
-        window.transient_message = "Checking…"
-        window._resize_for_cards(window.transient_message)
+        card.update_children(window.dropdown_rows(row.state))
+        with mock.patch.object(
+            widget.QTimer, "singleShot", side_effect=lambda _ms, _callback: None
+        ):
+            window._show_transient("Checking…")
+        window._resize_for_cards()
         before = window.height()
 
         window.eventFilter(card.chevron, self.mouse_release())
 
+        # A transient message lives in the header while cards exist; it must not
+        # add a status row or move the bottom-anchored window.
         self.assertEqual(
             window.height(), before + widget.DROPDOWN_ROW_HEIGHT
         )
+        self.assertEqual(window.title_label.text(), "Checking…")
         window.close()
 
     def test_destroy_removes_child_targets(self) -> None:
@@ -462,6 +506,280 @@ class SessionCardTests(QtTestCase):
 
         self.assertNotIn(child_widget, window.drag_targets)
         self.assertNotIn(chevron, window.button_targets)
+        window.close()
+
+
+class CardClickStabilityTests(QtTestCase):
+    """Card clicks navigate; only header targets own window dragging."""
+
+    def test_every_card_target_click_focuses_without_moving_the_window(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        row = self.make_row("ses_root")
+        card = widget.SessionCard(window, row)
+        child = self.make_row("ses_child", depth=1)
+        child.state.parent_id = "ses_root"
+        window.expanded_keys.add(card.key)
+        card.update_children([child])
+        targets = list(card.targets) + [card.child_widgets[0]]
+
+        with (
+            mock.patch.object(window, "move") as move,
+            mock.patch.object(window, "focus_session") as focus,
+            mock.patch.object(
+                window.drag, "press", wraps=window.drag.press
+            ) as tracker_press,
+            mock.patch.object(
+                window.drag, "move", wraps=window.drag.move
+            ) as tracker_move,
+        ):
+            for target in targets:
+                window.eventFilter(target, self.mouse_press(100, 100))
+                window.eventFilter(target, self.mouse_move(145, 130))
+                window.eventFilter(target, self.mouse_release())
+
+            move.assert_not_called()
+            tracker_press.assert_not_called()
+            tracker_move.assert_not_called()
+            self.assertEqual(focus.call_count, len(targets))
+            focus.assert_any_call(row.state, tui_id="", tui_pid=None)
+        self.assertFalse(window.drag.dragged)
+        window.close()
+
+    def test_card_click_does_not_consult_a_stale_drag_flag(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        card = widget.SessionCard(window, self.make_row("ses_root"))
+        window.drag.dragged = True
+
+        with mock.patch.object(window, "focus_session") as focus:
+            window.eventFilter(card.name_label, self.mouse_release())
+
+        focus.assert_called_once()
+        window.close()
+
+    def test_header_logo_and_title_still_drag_over_threshold(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        origin = (window.x(), window.y())
+
+        with (
+            mock.patch.object(window, "move") as move,
+            mock.patch.object(window, "focus_session") as focus,
+        ):
+            for target in (window.header, window.logo_icon, window.title_label):
+                move.reset_mock()
+                window.eventFilter(target, self.mouse_press(100, 100))
+                window.eventFilter(target, self.mouse_move(103, 102))
+                move.assert_not_called()
+                window.eventFilter(target, self.mouse_move(130, 120))
+                move.assert_called_once_with(origin[0] + 30, origin[1] + 20)
+                window.eventFilter(target, self.mouse_release())
+            focus.assert_not_called()
+        window.close()
+
+    def test_transient_message_uses_header_and_keeps_geometry_when_cards_exist(
+        self,
+    ) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        server = "http://127.0.0.1:28894"
+        window.store.bootstrap(
+            server,
+            [{"id": "root", "title": "Root", "location": {"directory": "C:/p"}}],
+            set(),
+            {},
+            {},
+        )
+        window.tui_roots = [
+            widget.TuiRegistration("t1", 10, "C:/p", "root", server)
+        ]
+        with mock.patch.object(
+            widget, "get_work_area", return_value=(0, 0, 1920, 1000)
+        ):
+            window.sync_rows(window.store.visible_rows(window.tui_roots))
+            geometry = (window.x(), window.y(), window.width(), window.height())
+            callbacks: list[Any] = []
+            with mock.patch.object(
+                widget.QTimer,
+                "singleShot",
+                side_effect=lambda _ms, callback: callbacks.append(callback),
+            ):
+                window._show_transient(widget.NAVIGATION_SUCCESS_MESSAGE)
+
+            self.assertEqual(
+                (window.x(), window.y(), window.width(), window.height()), geometry
+            )
+            self.assertEqual(window.title_label.text(), widget.NAVIGATION_SUCCESS_MESSAGE)
+            self.assertTrue(window.status_label.isHidden())
+
+            window._render()
+            self.assertEqual(
+                (window.x(), window.y(), window.width(), window.height()), geometry
+            )
+            self.assertEqual(window.title_label.text(), widget.NAVIGATION_SUCCESS_MESSAGE)
+
+            self.assertEqual(len(callbacks), 1)
+            callbacks[0]()
+            self.assertEqual(window.title_label.text(), "OpenCode")
+            self.assertEqual(
+                (window.x(), window.y(), window.width(), window.height()), geometry
+            )
+        window.close()
+
+    def test_no_card_connection_error_still_uses_status_label(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        window.connection_sticky[""] = widget.NO_SERVICE_MESSAGE
+        window._refresh_connection_message()
+        window.sync_rows([])
+
+        self.assertFalse(window.status_label.isHidden())
+        self.assertEqual(window.status_label.text(), widget.NO_SERVICE_MESSAGE)
+        self.assertEqual(window.title_label.text(), "OpenCode")
+
+        window._show_transient(widget.NAVIGATION_FAILURE_MESSAGE)
+        self.assertFalse(window.status_label.isHidden())
+        self.assertEqual(window.status_label.text(), widget.NAVIGATION_FAILURE_MESSAGE)
+        window.close()
+
+
+class ChevronDropdownTests(QtTestCase):
+    """The chevron is a real 28px button; dropdown rows stay fully clickable."""
+
+    server = "http://127.0.0.1:1"
+
+    def bootstrap(self, window: widget.AuroraWindow, *, active: bool = True) -> Any:
+        window.store.bootstrap(
+            self.server,
+            [
+                {"id": "ses_root", "title": "Root", "location": {"directory": "C:/p"}},
+                {"id": "ses_child", "parentID": "ses_root", "title": "Child"},
+            ],
+            {"ses_child"} if active else set(),
+            {},
+            {},
+        )
+        row = widget.DisplayRow(window.store.get(self.server, "ses_root"), 0)
+        return row
+
+    def test_chevron_is_28px_button_with_mouse_transparent_svg(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        row = self.bootstrap(window)
+        card = widget.SessionCard(window, row)
+        card.update_children(window.dropdown_rows(row.state))
+
+        chevron = card.chevron
+        self.assertIsInstance(chevron, QFrame)
+        self.assertEqual(chevron.size(), QSize(28, 28))
+        self.assertIn(chevron, window.button_targets)
+        icon = card.chevron_icon
+        self.assertIsInstance(icon, widget.SvgIcon)
+        self.assertEqual(icon.name, "chevron-down")
+        self.assertEqual(icon.size(), QSize(14, 14))
+        self.assertTrue(icon.testAttribute(Qt.WA_TransparentForMouseEvents))
+        self.assertEqual(chevron.toolTip(), "Развернуть активных агентов")
+        self.assertEqual(
+            chevron.accessibleName(), "Развернуть активных агентов"
+        )
+        window.close()
+
+    def test_toggle_updates_icon_and_accessible_text(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        row = self.bootstrap(window)
+        card = widget.SessionCard(window, row)
+        card.update_children(window.dropdown_rows(row.state))
+
+        window.eventFilter(card.chevron, self.mouse_release())
+        self.assertIn(card.key, window.expanded_keys)
+        self.assertEqual(card.chevron_icon.name, "chevron-up")
+        self.assertEqual(card.chevron.toolTip(), "Свернуть активных агентов")
+        self.assertEqual(
+            card.chevron.accessibleName(), "Свернуть активных агентов"
+        )
+        self.assertEqual(len(card.child_widgets), 1)
+
+        window.eventFilter(card.chevron, self.mouse_release())
+        self.assertNotIn(card.key, window.expanded_keys)
+        self.assertEqual(card.chevron_icon.name, "chevron-down")
+        self.assertEqual(card.chevron.toolTip(), "Развернуть активных агентов")
+        self.assertEqual(card.child_widgets, [])
+        window.close()
+
+    def test_chevron_button_exists_only_with_rows_or_expansion(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        card = widget.SessionCard(window, self.make_row("ses_root"))
+        card.update_children([])
+        self.assertNotIn(card.chevron, window.button_targets)
+        self.assertTrue(card.chevron.isHidden())
+
+        row = self.bootstrap(window)
+        card.update_children(window.dropdown_rows(row.state))
+        self.assertIn(card.chevron, window.button_targets)
+        self.assertFalse(card.chevron.isHidden())
+
+        window.expanded_keys.add(card.key)
+        card.update_children([])
+        self.assertIn(card.chevron, window.button_targets)
+        window.close()
+
+    def test_every_child_widget_is_clickable_and_cleanup_is_complete(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        row = self.bootstrap(window)
+        card = widget.SessionCard(window, row)
+        window.expanded_keys.add(card.key)
+        card.update_children(window.dropdown_rows(row.state))
+        frame = card.child_widgets[0]
+        row_targets = [frame, *frame.findChildren(QWidget)]
+
+        self.assertGreaterEqual(len(row_targets), 4)
+        for target in row_targets:
+            self.assertIsInstance(
+                window.drag_targets[target], widget.SessionChildCard
+            )
+        with mock.patch.object(window, "focus_session") as focus:
+            for target in row_targets:
+                window.eventFilter(target, self.mouse_release())
+            self.assertEqual(focus.call_count, len(row_targets))
+
+        card.update_children([])
+        for target in row_targets:
+            self.assertNotIn(target, window.drag_targets)
+
+        card.destroy()
+        for target in (*card.targets, card.chevron, card.chevron_icon):
+            self.assertNotIn(target, window.drag_targets)
+            self.assertNotIn(target, window.button_targets)
+        window.close()
+
+    def test_active_demoted_child_auto_expands_parent_and_idle_is_hidden(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        self.bootstrap(window)
+        window.tui_roots = [
+            widget.TuiRegistration("tui_1", 10, "C:/p", "ses_child", self.server)
+        ]
+        window.sync_rows(window.store.visible_rows(window.tui_roots))
+        self.assertIn((self.server, "ses_child"), window.cards)
+
+        window.tui_roots[0] = dataclasses.replace(
+            window.tui_roots[0], current_session_id="ses_root"
+        )
+        window.sync_rows(window.store.visible_rows(window.tui_roots))
+        parent = window.cards[(self.server, "ses_root")]
+        self.assertIn(parent.key, window.expanded_keys)
+        child_keys = {
+            target.key
+            for target in window.drag_targets.values()
+            if isinstance(target, widget.SessionChildCard)
+        }
+        self.assertEqual(child_keys, {(self.server, "ses_child")})
+
+        window.store.get(self.server, "ses_child").active = False
+        window.sync_rows(window.store.visible_rows(window.tui_roots))
+        self.assertEqual(parent.child_widgets, [])
+        self.assertEqual(
+            [
+                target.key
+                for target in window.drag_targets.values()
+                if isinstance(target, widget.SessionChildCard)
+            ],
+            [],
+        )
         window.close()
 
 
