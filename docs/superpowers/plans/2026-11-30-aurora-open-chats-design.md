@@ -703,9 +703,18 @@ git commit -m "feat: expand active subagents inside session cards"
 
 ### Task 6: Route navigation through the card's own TUI
 
+**Spec-aligned additions (spec lines 33-36, 43, 64, 72):**
+
+- Одна карточка на уникальный `currentSessionID`, но она показывает счётчик живых TUI, если одну сессию открывают несколько регистраций.
+- Клик по телу карточки использует её собственный `tuiInstanceID`. Если все registration этой карточки уже показывают её сессию, `selectSession` не вызывается — только фокусируется один живой терминал.
+- Клик по строке субагента использует `tuiInstanceID` родительской карточки и `sessionID` субагента.
+- Если нужный TUI исчез, показывается transient «Точный переход недоступен» и фокусируется терминал по последнему известному PID; успех не утверждается.
+- `safe_snapshot()` расширяется полями `question` и `tui_count` без путей и содержимого.
+- Сообщение об ошибке `listTuis` — «Переподключение…» (spec line 64).
+
 **Files:**
 - Modify: `widget.py:560-585`, `widget.py:1739-1859`
-- Modify: `tests/test_widget.py:414-578`
+- Modify: `tests/test_widget.py:414-578`, `tests/test_qt_ui.py`
 
 - [ ] **Step 1: Write the failing tests**
 
