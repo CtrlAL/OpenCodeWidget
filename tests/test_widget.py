@@ -800,6 +800,7 @@ class NavigationThreadingTests(unittest.TestCase):
 class SoundPlayerTests(unittest.TestCase):
     def test_plays_each_kind_once_per_session_within_cooldown(self):
         winsound = mock.Mock(SND_FILENAME=0x00020000, SND_ASYNC=0x0001)
+        flags = winsound.SND_FILENAME | winsound.SND_ASYNC
         player = widget.SoundPlayer(
             paths={"question": "question.wav", "completed": "completed.wav"},
             muted=lambda: False,
@@ -810,8 +811,16 @@ class SoundPlayerTests(unittest.TestCase):
         self.assertTrue(player.play("question", "ses_1", now=100.0))
         self.assertFalse(player.play("question", "ses_1", now=100.5))
         self.assertTrue(player.play("question", "ses_2", now=100.5))
-        winsound.PlaySound.assert_any_call(
-            "question.wav", winsound.SND_FILENAME | winsound.SND_ASYNC
+        self.assertTrue(player.play("completed", "ses_1", now=100.5))
+        self.assertTrue(player.play("question", "ses_1", now=101.0))
+        self.assertEqual(
+            winsound.PlaySound.call_args_list,
+            [
+                mock.call("question.wav", flags),
+                mock.call("question.wav", flags),
+                mock.call("completed.wav", flags),
+                mock.call("question.wav", flags),
+            ],
         )
 
     def test_mute_and_focus_suppress_sound(self):
@@ -842,6 +851,42 @@ class SoundPlayerTests(unittest.TestCase):
         )
 
         self.assertFalse(player.play("question", "ses_1", now=1.0))
+
+    def test_play_sound_error_does_not_consume_cooldown(self):
+        winsound = mock.Mock(SND_FILENAME=0x00020000, SND_ASYNC=0x0001)
+        flags = winsound.SND_FILENAME | winsound.SND_ASYNC
+        player = widget.SoundPlayer(
+            paths={"question": "question.wav"},
+            muted=lambda: False,
+            focused=lambda: False,
+            winsound_module=winsound,
+        )
+
+        winsound.PlaySound.side_effect = RuntimeError("no audio device")
+        self.assertFalse(player.play("question", "ses_1", now=100.0))
+        self.assertEqual(player.last_played, {})
+
+        winsound.PlaySound.side_effect = None
+        self.assertTrue(player.play("question", "ses_1", now=100.0))
+        self.assertEqual(
+            winsound.PlaySound.call_args_list,
+            [mock.call("question.wav", flags), mock.call("question.wav", flags)],
+        )
+
+    def test_uses_current_module_winsound_when_not_injected(self):
+        with mock.patch("widget.winsound") as winsound:
+            winsound.SND_FILENAME = 0x00020000
+            winsound.SND_ASYNC = 0x0001
+            player = widget.SoundPlayer(
+                paths={"question": "question.wav"},
+                muted=lambda: False,
+                focused=lambda: False,
+            )
+
+            self.assertTrue(player.play("question", "ses_1", now=1.0))
+            winsound.PlaySound.assert_called_once_with(
+                "question.wav", winsound.SND_FILENAME | winsound.SND_ASYNC
+            )
 
 
 if __name__ == "__main__":

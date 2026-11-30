@@ -1420,11 +1420,20 @@ class StatusRing(QWidget):
             painter.end()
 
 
+_UNSET = object()
+
+
 class SoundPlayer:
     """Play short notification tones with per-session debouncing.
 
-    ``winsound_module`` defaults to the platform module; pass ``None`` to
-    disable playback entirely (unsupported platforms and tests).
+    ``paths`` must map each kind to an existing WAV file.  ``play`` accepts
+    ``now`` as an injectable clock for tests; ``True`` means PlaySound was
+    called, not that the OS actually produced audio.  Playback errors
+    (RuntimeError/OSError) return ``False`` without consuming the debounce.
+
+    ``winsound_module`` resolves the current module-level ``winsound`` when
+    omitted, so patching ``widget.winsound`` takes effect; explicit ``None``
+    disables playback entirely (unsupported platforms and tests).
     """
 
     def __init__(
@@ -1432,13 +1441,13 @@ class SoundPlayer:
         paths: dict[str, str],
         muted: Callable[[], bool],
         focused: Callable[[], bool],
-        winsound_module: Any = winsound,
+        winsound_module: Any = _UNSET,
         cooldown: float = 0.75,
     ) -> None:
         self.paths = paths
         self.muted = muted
         self.focused = focused
-        self.winsound = winsound_module
+        self.winsound = winsound if winsound_module is _UNSET else winsound_module
         self.cooldown = cooldown
         self.last_played: dict[tuple[str, str], float] = {}
 
@@ -1451,11 +1460,14 @@ class SoundPlayer:
         key = (session_id, kind)
         if current - self.last_played.get(key, float("-inf")) < self.cooldown:
             return False
+        try:
+            self.winsound.PlaySound(
+                self.paths[kind],
+                self.winsound.SND_FILENAME | self.winsound.SND_ASYNC,
+            )
+        except (RuntimeError, OSError):
+            return False
         self.last_played[key] = current
-        self.winsound.PlaySound(
-            self.paths[kind],
-            self.winsound.SND_FILENAME | self.winsound.SND_ASYNC,
-        )
         return True
 
 
