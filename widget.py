@@ -79,6 +79,7 @@ ICON_DIR = Path(__file__).resolve().parent / "assets" / "icons"
 ICON_SIZE = 24
 RING_SIZE = 28
 CARD_HEIGHT = 52
+DROPDOWN_ROW_HEIGHT = 34
 STATUS_COLORS = {
     "busy": "#56d77a",
     "question": "#e7b955",
@@ -549,6 +550,35 @@ class SessionStore:
             parent = self.find(state.server_url, parent_id)
             parent_id = parent.parent_id if parent else None
         return False
+
+    def _descendant_depth(self, state: SessionState, root_id: str) -> int:
+        seen = {state.session_id}
+        parent_id = state.parent_id
+        depth = 1
+        while parent_id and parent_id not in seen:
+            if parent_id == root_id:
+                return depth
+            parent = self.find(state.server_url, parent_id)
+            parent_id = parent.parent_id if parent else None
+            depth += 1
+        return 0
+
+    def active_descendants(
+        self, root: SessionState, current_ids: Iterable[str] = ()
+    ) -> list[DisplayRow]:
+        """Non-idle descendants of ``root``, plus descendants open in a TUI."""
+        current = set(current_ids)
+        result: list[DisplayRow] = []
+        for (server_url, _), state in self._sessions.items():
+            if server_url != root.server_url or state.session_id == root.session_id:
+                continue
+            depth = self._descendant_depth(state, root.session_id)
+            if not depth:
+                continue
+            if state.status == "idle" and state.session_id not in current:
+                continue
+            result.append(DisplayRow(state, depth))
+        return result
 
     def visible_rows(
         self, tuis: Iterable[TuiRegistration] = (), now: float | None = None
@@ -1524,15 +1554,22 @@ class SessionCard(QFrame):
         self.key = (row.state.server_url, row.session_id)
         self.setFixedHeight(CARD_HEIGHT)
         self.setCursor(Qt.PointingHandCursor)
+        self.child_widgets: list[QFrame] = []
 
-        layout = QHBoxLayout(self)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        self.header_frame = QFrame(self)
+        self.header_frame.setFixedHeight(CARD_HEIGHT)
+        outer.addWidget(self.header_frame)
+        layout = QHBoxLayout(self.header_frame)
         layout.setContentsMargins(6 + row.depth * 14, 4, 8, 4)
         layout.setSpacing(8)
 
-        self.indicator = StatusRing(self, RING_SIZE, row.state.status)
+        self.indicator = StatusRing(self.header_frame, RING_SIZE, row.state.status)
         layout.addWidget(self.indicator, 0, Qt.AlignVCenter)
 
-        self.text_frame = QFrame(self)
+        self.text_frame = QFrame(self.header_frame)
         text_layout = QVBoxLayout(self.text_frame)
         text_layout.setContentsMargins(0, 0, 0, 0)
         text_layout.setSpacing(0)
@@ -1543,12 +1580,19 @@ class SessionCard(QFrame):
             text_layout.addWidget(label)
         layout.addWidget(self.text_frame, 1)
 
-        self.timer_label = QLabel(self)
+        self.timer_label = QLabel(self.header_frame)
         self.timer_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         layout.addWidget(self.timer_label, 0)
 
+        self.chevron = SvgIcon("chevron-down", AURORA_MUTED, 14, self.header_frame)
+        self.chevron.setCursor(Qt.PointingHandCursor)
+        layout.addWidget(self.chevron, 0, Qt.AlignVCenter)
+        app.button_targets[self.chevron] = self.toggle_children
+        self.chevron.installEventFilter(app)
+
         self.targets = (
             self,
+            self.header_frame,
             self.indicator,
             self.text_frame,
             self.name_label,
@@ -1562,7 +1606,67 @@ class SessionCard(QFrame):
         self.update(row, time.time(), 0)
 
     def sizeHint(self) -> QSize:
-        return QSize(self.app.WIDTH - 8, CARD_HEIGHT)
+        return QSize(self.app.WIDTH - 8, self.height())
+
+    @staticmethod
+    def _timer_text(state: SessionState, now: float | None = None) -> str:
+        now = time.time() if now is None else now
+        if state.status in {"busy", "permission", "retry"} and state.run_started:
+            return format_duration(now - state.run_started)
+        return ""
+
+    def update_children(self, rows: list[DisplayRow]) -> None:
+        layout = self.layout()
+        for widget in self.child_widgets:
+            layout.removeWidget(widget)
+            self.app.unregister_card_target(widget)
+            widget.setParent(None)
+            widget.deleteLater()
+        self.child_widgets = []
+
+        if self.key in self.app.expanded_keys:
+            for row in rows:
+                child = QFrame(self)
+                child.setFixedHeight(DROPDOWN_ROW_HEIGHT)
+                child_layout = QHBoxLayout(child)
+                child_layout.setContentsMargins(30, 4, 8, 4)
+                child_layout.setSpacing(6)
+                visual = indicator_visual(row.state.status)
+                if visual.icon:
+                    indicator: QWidget = SvgIcon(
+                        visual.icon, AURORA_MUTED, 14, child
+                    )
+                else:
+                    indicator = StatusRing(child, 18, row.state.status)
+                child_layout.addWidget(indicator, 0, Qt.AlignVCenter)
+                label = QLabel(row.state.title, child)
+                label.setTextInteractionFlags(Qt.NoTextInteraction)
+                child_layout.addWidget(label, 1)
+                timer_label = QLabel(self._timer_text(row.state), child)
+                timer_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                child_layout.addWidget(timer_label, 0)
+                layout.addWidget(child)
+                self.child_widgets.append(child)
+                child_key = (row.state.server_url, row.session_id)
+                self.app.register_card_target(
+                    child,
+                    SessionChildCard(self.app, child, row, child_key, self.key),
+                )
+
+        self.setFixedHeight(
+            CARD_HEIGHT + len(self.child_widgets) * DROPDOWN_ROW_HEIGHT
+        )
+
+    def toggle_children(self) -> None:
+        if self.key in self.app.expanded_keys:
+            self.app.expanded_keys.discard(self.key)
+            rows: list[DisplayRow] = []
+        else:
+            self.app.expanded_keys.add(self.key)
+            rows = self.app.dropdown_rows(self.row.state)
+        self.update_children(rows)
+        if self.key in self.app.cards:
+            self.app._resize_for_cards()
 
     def update(  # type: ignore[override]
         self,
@@ -1586,7 +1690,7 @@ class SessionCard(QFrame):
             "}"
             f"QLabel {{ color: {AURORA_TEXT}; background: transparent; }}"
         )
-        self.layout().setContentsMargins(6 + row.depth * 14, 4, 8, 4)
+        self.header_frame.layout().setContentsMargins(6 + row.depth * 14, 4, 8, 4)
         self.indicator.set_status(state.status)
 
         project = Path(state.directory).name if state.directory else "OpenCode"
@@ -1599,17 +1703,31 @@ class SessionCard(QFrame):
         self.name_label.setText(primary)
         self.detail_label.setText(secondary)
         self.detail_label.setStyleSheet(f"QLabel {{ color: {AURORA_MUTED}; }}")
-        timer = ""
-        if state.status in {"busy", "permission", "retry"} and state.run_started:
-            timer = format_duration(now - state.run_started)
-        self.timer_label.setText(timer)
+        self.timer_label.setText(self._timer_text(state, now))
         return None
 
     def destroy(self) -> None:
+        for widget in self.child_widgets:
+            self.app.unregister_card_target(widget)
         for widget in self.targets:
             self.app.unregister_card_target(widget)
+        self.app.button_targets.pop(self.chevron, None)
         self.setParent(None)
         self.deleteLater()
+
+
+@dataclass(frozen=True)
+class SessionChildCard:
+    """Lightweight click target for a row inside an expanded card."""
+
+    app: "AuroraWindow"
+    widget: QWidget
+    row: DisplayRow
+    key: tuple[str, str]
+    parent_key: tuple[str, str]
+
+
+CardTarget = SessionCard | SessionChildCard
 
 
 class AuroraWindow(QWidget):
@@ -1644,8 +1762,9 @@ class AuroraWindow(QWidget):
         self.connection_sticky: str = ""
         self.cards: dict[tuple[str, str], SessionCard] = {}
         self.card_order: tuple[tuple[str, str], ...] = ()
+        self.expanded_keys: set[tuple[str, str]] = set()
         self.last_row_count = -1
-        self.drag_targets: dict[QWidget, SessionCard | None] = {}
+        self.drag_targets: dict[QWidget, CardTarget | None] = {}
         self.button_targets: dict[QWidget, Any] = {}
         self._build_ui()
 
@@ -1722,15 +1841,23 @@ class AuroraWindow(QWidget):
         button.installEventFilter(self)
         return button
 
-    def register_card_target(self, widget: QWidget, card: SessionCard) -> None:
+    def register_card_target(self, widget: QWidget, card: CardTarget) -> None:
         self.register_drag_target(widget, card)
 
     def unregister_card_target(self, widget: QWidget) -> None:
         self.drag_targets.pop(widget, None)
 
-    def register_drag_target(self, widget: QWidget, card: SessionCard | None) -> None:
+    def register_drag_target(self, widget: QWidget, card: CardTarget | None) -> None:
         self.drag_targets[widget] = card
         widget.installEventFilter(self)
+
+    def dropdown_rows(self, state: SessionState) -> list[DisplayRow]:
+        current_ids = {
+            registration.current_session_id
+            for registration in self.tui_roots
+            if registration.current_session_id
+        }
+        return self.store.active_descendants(state, current_ids)
 
     def eventFilter(self, obj: QWidget, event: QEvent) -> bool:  # type: ignore[override]
         kind = event.type()
@@ -1837,8 +1964,53 @@ class AuroraWindow(QWidget):
     ) -> KeyReconciliation:
         """Reconcile card widgets by session key without rebuilding retained rows."""
         rows = list(rows)
+        rows_by_key = {
+            (row.state.server_url, row.session_id): row for row in rows
+        }
+        current_ids = {
+            registration.current_session_id
+            for registration in self.tui_roots
+            if registration.current_session_id
+        }
+        card_rows = [
+            row for row in rows if row.depth == 0 or row.session_id in current_ids
+        ]
+        card_keys = {
+            (row.state.server_url, row.session_id) for row in card_rows
+        }
+        children_by_key: dict[tuple[str, str], list[DisplayRow]] = {
+            key: [] for key in card_keys
+        }
+        dropdown_by_key = {
+            key: {
+                (child.state.server_url, child.session_id)
+                for child in self.dropdown_rows(rows_by_key[key].state)
+            }
+            for key in card_keys
+        }
+        for row in rows:
+            key = (row.state.server_url, row.session_id)
+            if key in card_keys:
+                continue
+            parent_key = (
+                (row.state.server_url, row.state.parent_id)
+                if row.state.parent_id
+                else None
+            )
+            while parent_key and parent_key not in card_keys:
+                parent_row = rows_by_key.get(parent_key)
+                parent_state = (
+                    parent_row.state
+                    if parent_row
+                    else self.store.find(parent_key[0], parent_key[1])
+                )
+                parent_id = parent_state.parent_id if parent_state else None
+                parent_key = (parent_key[0], parent_id) if parent_id else None
+            if parent_key in card_keys and key in dropdown_by_key[parent_key]:
+                children_by_key[parent_key].append(row)
+
         requested = tuple(
-            (row.state.server_url, row.session_id) for row in rows
+            (row.state.server_url, row.session_id) for row in card_rows
         )
         reconciliation = reconcile_keys(self.card_order, requested)
         for key in reconciliation.removed:
@@ -1846,9 +2018,6 @@ class AuroraWindow(QWidget):
             if card is not None:
                 card.destroy()
 
-        rows_by_key = {
-            (row.state.server_url, row.session_id): row for row in rows
-        }
         for key in reconciliation.added:
             self.cards[key] = SessionCard(self, rows_by_key[key])
 
@@ -1859,19 +2028,30 @@ class AuroraWindow(QWidget):
 
         now = time.time() if now is None else now
         for key in requested:
-            self.cards[key].update(rows_by_key[key], now, 0)
+            card = self.cards[key]
+            card.update(rows_by_key[key], now, 0)
+            card.update_children(children_by_key[key])
 
         message = self.transient_message or (
-            self.connection_message if not rows else ""
+            self.connection_message if not card_rows else ""
         )
-        if not rows and not message:
+        if not card_rows and not message:
             message = "No active sessions"
         self.status_label.setVisible(bool(message))
         self.status_label.setText(message)
 
-        count = max(1, len(rows))
-        height = self.HEADER_HEIGHT + min(count, 12) * self.ROW_HEIGHT + 2
-        if message and rows:
+        self._resize_for_cards(message if card_rows else "")
+        self.last_row_count = len(card_rows)
+        return reconciliation
+
+    def _resize_for_cards(self, message: str = "") -> None:
+        heights = [
+            self.cards[key].height()
+            for key in self.card_order[:12]
+            if key in self.cards
+        ]
+        height = self.HEADER_HEIGHT + sum(heights) + 2
+        if message and heights:
             height += 30
         _, top, _, bottom = get_work_area()
         height = max(self.HEADER_HEIGHT + 16, min(height, bottom - top - 16))
@@ -1880,8 +2060,6 @@ class AuroraWindow(QWidget):
             left, _, right, _ = get_work_area()
             self.move(right - self.WIDTH - 12, bottom - height - 12)
             self.positioned = True
-        self.last_row_count = len(rows)
-        return reconciliation
 
     def _hover(self, key: tuple[str, str]) -> None:
         if self.hover_key == key:

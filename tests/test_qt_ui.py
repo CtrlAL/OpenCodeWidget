@@ -13,8 +13,15 @@ from xml.etree import ElementTree
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QByteArray, QEasingCurve, QSize, Qt  # noqa: E402
-from PySide6.QtGui import QImage  # noqa: E402
+from PySide6.QtCore import (  # noqa: E402
+    QByteArray,
+    QEasingCurve,
+    QEvent,
+    QPointF,
+    QSize,
+    Qt,
+)
+from PySide6.QtGui import QImage, QMouseEvent  # noqa: E402
 from PySide6.QtSvg import QSvgRenderer  # noqa: E402
 from PySide6.QtWidgets import QApplication, QLabel  # noqa: E402
 
@@ -25,6 +32,7 @@ ROOT = Path(__file__).resolve().parent.parent
 ICONS = ROOT / "assets" / "icons"
 EXPECTED_ICONS = (
     "logo-flow",
+    "chevron-down",
     "volume-2",
     "volume-x",
     "x",
@@ -51,6 +59,17 @@ class QtTestCase(unittest.TestCase):
             run_started=time.time(),
         )
         return widget.DisplayRow(state, depth)
+
+    @staticmethod
+    def mouse_release() -> QMouseEvent:
+        return QMouseEvent(
+            QEvent.MouseButtonRelease,
+            QPointF(1, 1),
+            QPointF(1, 1),
+            Qt.LeftButton,
+            Qt.LeftButton,
+            Qt.NoModifier,
+        )
 
 
 class SvgAssetTests(QtTestCase):
@@ -173,6 +192,59 @@ class SessionCardTests(QtTestCase):
             self.assertEqual(update.call_count, 0)
         window.close()
 
+    def test_card_height_expands_by_dropdown_row_height(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        card = widget.SessionCard(window, self.make_row("ses_root"))
+        window.expanded_keys.add(card.key)
+        child = widget.DisplayRow(
+            widget.SessionState("http://127.0.0.1:28894", "ses_child"), 1
+        )
+
+        card.update_children([child])
+
+        self.assertEqual(
+            card.height(), widget.CARD_HEIGHT + widget.DROPDOWN_ROW_HEIGHT
+        )
+        window.close()
+
+    def test_chevron_does_not_trigger_navigation(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        card = widget.SessionCard(window, self.make_row("ses_root"))
+        self.assertIn(card.chevron, window.button_targets)
+
+        with mock.patch.object(window, "focus_session") as focus:
+            window.eventFilter(card.chevron, self.mouse_release())
+            focus.assert_not_called()
+        self.assertIn(card.key, window.expanded_keys)
+
+        with mock.patch.object(window, "focus_session") as focus:
+            window.eventFilter(card.chevron, self.mouse_release())
+            focus.assert_not_called()
+        self.assertNotIn(card.key, window.expanded_keys)
+        self.assertEqual(card.height(), widget.CARD_HEIGHT)
+        window.close()
+
+    def test_child_row_click_targets_child_session(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        card = widget.SessionCard(window, self.make_row("ses_root"))
+        child = self.make_row("ses_child", depth=1)
+        child.state.parent_id = "ses_root"
+        window.expanded_keys.add(card.key)
+
+        card.update_children([child])
+
+        child_widget = card.child_widgets[0]
+        child_target = window.drag_targets[child_widget]
+        self.assertEqual(child_target.row.session_id, "ses_child")
+        self.assertEqual(
+            child_target.key, ("http://127.0.0.1:28894", "ses_child")
+        )
+        with mock.patch.object(window, "focus_session") as focus:
+            window.eventFilter(child_widget, self.mouse_release())
+            focus.assert_called_once()
+            self.assertIs(focus.call_args.args[0], child.state)
+        window.close()
+
 
 class AuroraWindowTests(QtTestCase):
     def test_window_is_390px_frameless_and_topmost(self) -> None:
@@ -191,6 +263,35 @@ class AuroraWindowTests(QtTestCase):
         for label in window.findChildren(QLabel):
             self.assertNotIn("🔔", label.text())
             self.assertNotIn("🔕", label.text())
+        window.close()
+
+    def test_card_expands_only_active_descendants(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        server = "http://127.0.0.1:1"
+        window.store.bootstrap(
+            server,
+            [
+                {"id": "root", "title": "Root", "location": {"directory": "C:/p"}},
+                {"id": "child_busy", "parentID": "root", "title": "Busy"},
+                {"id": "child_idle", "parentID": "root", "title": "Idle"},
+            ],
+            {"child_busy"},
+            {},
+            {},
+        )
+        window.tui_roots = [widget.TuiRegistration("tui_1", 10, "C:/p", "root")]
+
+        rows = window.dropdown_rows(window.store.get(server, "root"))
+
+        self.assertEqual([row.session_id for row in rows], ["child_busy"])
+
+        window.tui_roots.append(
+            widget.TuiRegistration("tui_2", 11, "C:/p", "child_idle")
+        )
+        rows = window.dropdown_rows(window.store.get(server, "root"))
+        self.assertEqual(
+            [row.session_id for row in rows], ["child_busy", "child_idle"]
+        )
         window.close()
 
     def test_sync_rows_reuses_cards_by_session_key(self) -> None:
