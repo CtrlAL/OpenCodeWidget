@@ -899,7 +899,7 @@ git commit -m "feat: play question and completion sounds from widget events"
 ### Task 8: Installer, docs, and final verification
 
 **Files:**
-- Modify: `Install-Widget.ps1`, `tests/test_install_script.py`, `README.md`
+- Verify: `Install-Widget.ps1` (already copies `assets` recursively); Modify: `tests/test_install_script.py`, `README.md`
 - Modify: `docs/verification/live-2.4.2.md`
 
 - [ ] **Step 1: Write the failing installer test**
@@ -924,20 +924,11 @@ Use the existing `run_installer` helper or add one that invokes `Install-Widget.
 - [ ] **Step 2: Run tests to verify they fail**
 
 Run: `$env:QT_QPA_PLATFORM="offscreen"; python -m unittest discover -s tests -p test_install_script.py`
-Expected: FAIL because the installer does not copy WAV files.
+Expected: PASS already, because `Copy-Runtime` in `Install-Widget.ps1` copies the whole `assets` directory recursively, which includes `assets/sounds/*.wav`. If this test fails for an unrelated reason, fix the test rather than the installer.
 
-- [ ] **Step 3: Implement installer copy**
+- [ ] **Step 3: Verify the existing installer path**
 
-In the runtime-copy section of `Install-Widget.ps1`, add next to the existing asset copy:
-
-```powershell
-$soundsSource = Join-Path $Source "assets\sounds"
-$soundsTarget = Join-Path $Target "assets\sounds"
-if (Test-Path -LiteralPath $soundsSource) {
-    New-Item -ItemType Directory -Force -Path $soundsTarget | Out-Null
-    Copy-Item -LiteralPath (Join-Path $soundsSource "*.wav") -Destination $soundsTarget -Force
-}
-```
+Do not add a second WAV copy rule. Read `Copy-Runtime` and confirm that `assets` is copied recursively to the runtime; change `Install-Widget.ps1` only if that recursive copy is absent. This avoids two sources of truth for asset deployment.
 
 - [ ] **Step 4: Update README**
 
