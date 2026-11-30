@@ -64,3 +64,75 @@ After the threading/installer fixes, the runtime was reinstalled and the same
 check was repeated from the installed venv: the selected child was acknowledged,
 the route was exact, the TUI PID stayed 26588, and the original session was
 restored with `session_exact: true`. Only routing metadata was recorded.
+
+## Automated/headless verification for Task 8 (2026-11-30)
+
+No new live manual run was performed for this task. The live exact-navigation
+evidence above is retained as historical evidence; everything below is static
+or headless automation run in this worktree.
+
+- Python suite with headless Qt: `QT_QPA_PLATFORM=offscreen python -m unittest
+  discover -s tests -p "test_*.py" -v` — 136 tests, all passing. The suite had
+  135 tests before the new README documentation test was added.
+- Plugin suite: `npm test --prefix plugin` — 23 tests, all passing.
+- `python -m py_compile widget.py` — exit 0, no output.
+- `git diff --check` — exit 0, no output.
+
+Static/automated evidence for the new behavior:
+
+- TUI-scoped open chats: `EventWorker` calls `listTuis()` and bootstraps only
+  those current session IDs; `SessionStore.visible_rows(tui_roots)` limits
+  roots to live registrations. Covered by
+  `test_visible_rows_use_tui_current_sessions_as_roots`,
+  `test_visible_rows_with_tui_without_current_session_hides_active_sessions`,
+  `test_visible_rows_keeps_ancestors_for_tui_on_child_session`, and
+  `test_bootstrap_fetches_tui_roots_even_when_idle` (idle TUI sessions remain
+  visible).
+- Drop-down and navigation: `SessionStore.active_descendants` plus
+  `AuroraWindow.dropdown_rows` keep non-idle descendants and descendants open
+  in a TUI. Covered by `test_card_expands_only_active_descendants` and
+  `test_current_tui_child_is_not_duplicated_in_parent_dropdown`. Clicks use the
+  clicked card's own registration (`test_card_body_click_passes_own_tui_id_and_pid`,
+  `test_child_row_click_targets_child_session`); failures stay neutral
+  (`test_worker_rejects_empty_tui_id_without_false_success`,
+  `test_apply_navigation_reports_fallback_without_exact_switch`).
+- Question lifecycle: only `form.created` with `kind == "question"` adds a
+  pending question and one signal; reply/cancel clear it without retaining an
+  answer. Covered by `test_form_created_emits_question_signal_once`,
+  `test_form_replied_clears_question_without_keeping_answer`,
+  `test_form_cancelled_clears_question`,
+  `test_reduce_event_keeps_only_question_form_metadata`,
+  `test_question_status_has_priority_over_busy`, and the offscreen Qt test
+  `test_question_status_shows_question_mark_glyph`.
+- Sounds: `SOUND_FOR_SIGNAL` maps only `question` and `completed`, and
+  `_drain_events` plays only for sessions present in `visible_rows(tui_roots)`.
+  Covered by `test_question_event_plays_once_for_visible_session`,
+  `test_busy_to_idle_plays_completed_for_visible_session`,
+  `test_event_without_tui_registration_does_not_play`,
+  `test_event_for_session_outside_open_chats_does_not_play`, and the explicitly
+  silent `test_permission_signal_does_not_play`.
+- Mute, focus, and debounce: `SoundPlayer.play` checks the muted/focused
+  callbacks, a per-`(session, kind)` cooldown, WAV existence, and a safe
+  `winsound` fallback. Covered by
+  `test_muted_and_active_window_suppress_real_play_sound`,
+  `test_mute_and_focus_suppress_sound`,
+  `test_plays_each_kind_once_per_session_within_cooldown`,
+  `test_play_sound_error_does_not_consume_cooldown`, and
+  `test_missing_winsound_does_not_crash`.
+- Privacy: event reduction drops form answers and payloads, TUI parsing keeps
+  only routing metadata, and `safe_snapshot()` adds only boolean `question` and
+  count `tui_count`. Covered by
+  `test_reduce_event_discards_tool_arguments_and_permission_metadata`,
+  `test_reduce_event_keeps_only_question_form_metadata`,
+  `test_parse_tui_registrations_keeps_only_routing_metadata`,
+  `test_safe_snapshot_reports_question_and_tui_count_without_routing_details`,
+  `test_safe_snapshot_counts_tuis_only_for_their_server`, and
+  `test_dump_state_uses_fresh_tuis_and_suppresses_rpc_errors`.
+- Installer: `Copy-Runtime` copies `assets` with `Copy-Item -Recurse -Force`.
+  Static recursion is covered by
+  `test_bundles_sounds_and_copies_assets_recursively`; the strengthened
+  `test_copy_runtime_replaces_directories_without_nesting_or_stale_files`
+  creates `assets/sounds/question.wav` and `assets/sounds/completed.wav` in a
+  temporary source, runs the real `Copy-Runtime` via PowerShell, and checks
+  both byte payloads under `install/assets/sounds`. `Install-Widget.ps1` was
+  not modified in this task.

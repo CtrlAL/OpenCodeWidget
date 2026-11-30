@@ -18,7 +18,8 @@ can switch an existing OpenCode TUI to an exact child session.
 - Renders child sessions as a tree beneath their root session.
 - Requests an acknowledged RPC route change so a click selects the exact child
   in the terminal that owns it.
-- Plays a Windows notification sound when work completes or needs permission.
+- Plays local Windows notification sounds when a question is waiting and when
+  work completes.
 - Supports mute, hover feedback, click-to-focus, and drag-to-move.
 
 ## Requirements
@@ -74,12 +75,30 @@ also needs **one restart** to load the TUI half and register itself. Restart eac
 
 ## Exact-switch fallback
 
-Clicking a child asks the `aurora-navigation` RPC for an acknowledged route
-change in the registered TUI and then focuses that same terminal process. When
-the plugin is not loaded, no TUI is registered, or several TUIs match
-ambiguously, the widget deliberately does **not** guess: it can still focus the
-parent terminal, but reports that an exact switch is unavailable. It never
-chooses a random terminal or claims a child was selected when it was not.
+Clicking a card targets the TUI that owns that card: the widget asks the
+`aurora-navigation` RPC for an acknowledged route change in that specific
+`tuiInstanceID` and then focuses the same terminal process. When the plugin is
+not loaded, that TUI has gone, or the RPC is refused, the widget deliberately
+does **not** guess: it may focus the terminal by the last known PID, but shows
+the neutral `Точный переход недоступен` and never claims a child was selected.
+An acknowledged exact switch shows `Точный переход выполнен`.
+
+## Открытые чаты, вопросы и звуки
+
+- Открытые чаты строятся только по текущим сессиям живых зарегистрированных
+  TUI (`listTuis`); активные сессии без TUI не становятся верхнеуровневыми
+  карточками. Карточка idle остаётся видимой, пока сессия открыта в TUI.
+- Раскрывающийся список показывает только активных и ожидающих
+  (active/waiting) субагентов: работа, вопрос, permission/retry и сессии,
+  открытые в TUI. Завершённые idle-строки скрываются.
+- Символ `?` означает ожидающий вопрос. Состояние вопроса имеет приоритет над
+  работающим состоянием; текст вопроса и ответы не сохраняются.
+- `question.wav` играет при появлении вопроса, `completed.wav` — после
+  завершения реальной работы. Звуки относятся только к открытым чатам.
+- Звук подавляется при `mute` и когда окно виджета в фокусе. Пути к WAV-файлам
+  не попадают в диагностику.
+- Каждый уже открытый TUI требует однократного перезапуска после установки
+  плагина; новые TUI подхватывают плагин автоматически.
 
 ## Privacy
 
@@ -115,7 +134,10 @@ Print a privacy-safe state snapshot:
 ```
 
 The snapshot contains only server port, session ID, project basename, state,
-tool name, and parent session ID.
+tool name, parent session ID, plus two privacy-safe fields: `question` (a
+question is pending) and `tui_count` (how many registered TUIs are on that
+session). It never includes full paths, conversation content, credentials, or
+answers.
 
 Check the plugin RPC from a running service:
 

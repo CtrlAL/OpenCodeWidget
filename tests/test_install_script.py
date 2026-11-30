@@ -95,11 +95,17 @@ class InstallerSourceTests(unittest.TestCase):
             root = Path(temp_name)
             source = root / "src"
             install = root / "install"
-            (source / "assets").mkdir(parents=True)
+            (source / "assets" / "sounds").mkdir(parents=True)
             (source / "plugin" / "src").mkdir(parents=True)
             for name in ("widget.py", "start_widget.bat", "requirements.txt"):
                 (source / name).write_text(f"new-{name}", encoding="utf-8")
             (source / "assets" / "icon.txt").write_text("new-icon", encoding="utf-8")
+            expected_sounds = {
+                "question.wav": b"RIFF-question-bytes",
+                "completed.wav": b"RIFF-completed-bytes",
+            }
+            for name, payload in expected_sounds.items():
+                (source / "assets" / "sounds" / name).write_bytes(payload)
             (source / "plugin" / "src" / "rpc.ts").write_text("new-rpc", encoding="utf-8")
             (source / "plugin" / "package.json").write_text('{"name":"new"}', encoding="utf-8")
 
@@ -158,6 +164,11 @@ class InstallerSourceTests(unittest.TestCase):
                 (install / "assets" / "icon.txt").read_text(encoding="utf-8"),
                 "new-icon",
             )
+            for name, payload in expected_sounds.items():
+                copied_sound = install / "assets" / "sounds" / name
+                with self.subTest(sound=name):
+                    self.assertTrue(copied_sound.is_file())
+                    self.assertEqual(copied_sound.read_bytes(), payload)
 
     def test_restarts_service_and_announces_one_time_tui_restart(self) -> None:
         self.assertIn("opencode service restart", self.source)
@@ -355,6 +366,40 @@ class DocumentationTests(unittest.TestCase):
         self.assertIn("fallback", source)
         self.assertRegex(source, r"restart.{0,80}once|once.{0,80}restart")
         self.assertIn("tui", source)
+
+    def test_readme_documents_open_chats_questions_and_sounds(self) -> None:
+        source = read(README)
+        heading = re.search(r"(?mi)^##\s+[^\n]*[А-Яа-яЁё][^\n]*$", source)
+        self.assertIsNotNone(heading, "README lacks a Russian behaviour section")
+        tail = source[heading.start() :]
+        following = re.search(r"(?m)^##\s+", tail[3:])
+        section = tail[: following.start() + 3] if following else tail
+        text = " ".join(section.lower().split())
+        requirements = {
+            "registered TUIs become open chats": (
+                r"(?:открыт(?:ые|ых|ый) чат|чаты).{0,160}(?:tui|зарегистрирован)"
+                r"|(?:tui|зарегистрирован).{0,160}(?:открыт|чаты)"
+            ),
+            "active or waiting subagents": (
+                r"(?:активн|ожидающ|active|waiting).{0,120}"
+                r"(?:субагент|потом|subagent)"
+                r"|(?:субагент|потом|subagent).{0,120}"
+                r"(?:активн|ожидающ|active|waiting)"
+            ),
+            "question mark": r"\?",
+            "question state": r"вопрос",
+            "question sound": r"question\.wav",
+            "completed sound": r"completed\.wav",
+            "mute suppresses sound": r"mute|беззвуч|заглуш",
+            "focus suppresses sound": r"фокус|активн(?:ое|ый) окно|active window",
+            "one TUI restart": (
+                r"(?:од(?:ин|нократн)|1\s*раз).{0,80}(?:перезапуск|рестарт)"
+                r"|(?:перезапуск|рестарт).{0,80}(?:од(?:ин|нократн)|1\s*раз)"
+            ),
+        }
+        for name, pattern in requirements.items():
+            with self.subTest(name=name):
+                self.assertRegex(text, pattern, name)
 
     def test_readme_documents_diagnostics(self) -> None:
         source = read(README)
