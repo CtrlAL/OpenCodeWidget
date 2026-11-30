@@ -799,7 +799,104 @@ git commit -m "feat: navigate through the clicked card's own TUI"
 
 ---
 
-### Task 7: Installer, docs, and final verification
+### Task 7: Подключение звуков к потоку событий
+
+**Files:**
+- Modify: `widget.py` (`AuroraWindow.__init__`, `AuroraWindow._drain_events`, `AuroraWindow._notify`)
+- Modify: `tests/test_widget.py`
+
+- [ ] **Step 1: Write the failing tests**
+
+Добавь в `tests/test_widget.py` класс `SoundWiringTests`. Используй существующий helper создания `AuroraWindow(autostart=False)` из тестов навигации:
+
+```python
+    def test_event_signal_plays_matching_sound_for_session(self):
+        app = self.make_app()
+        app.sounds = mock.Mock()
+        url = "http://127.0.0.1:1"
+        app.events.put(
+            (
+                "event",
+                url,
+                {
+                    "type": "form.created",
+                    "data": {
+                        "id": "form_1",
+                        "sessionID": "ses_1",
+                        "kind": "question",
+                    },
+                },
+            )
+        )
+        app._drain_events()
+        app.sounds.play.assert_called_once()
+        self.assertEqual(app.sounds.play.call_args.args[:2], ("question", "ses_1"))
+
+    def test_bootstrap_and_services_emit_no_sound(self):
+        app = self.make_app()
+        app.sounds = mock.Mock()
+        app.events.put(("bootstrap", "http://127.0.0.1:1", ([], set(), {}, {})))
+        app.events.put(("services", "", []))
+        app._drain_events()
+        app.sounds.play.assert_not_called()
+```
+
+- [ ] **Step 2: Run tests to verify they fail**
+
+Run: `$env:QT_QPA_PLATFORM="offscreen"; python -m unittest discover -s tests -p test_widget.py -k SoundWiringTests -v`
+
+Expected: FAIL, because `AuroraWindow` has no `sounds` player and the event branch only calls `_notify()`.
+
+- [ ] **Step 3: Wire sounds into the event loop**
+
+In `AuroraWindow.__init__`, create the player from the bundled assets next to `widget.py`:
+
+```python
+        sound_dir = Path(__file__).resolve().parent / "assets" / "sounds"
+        self.sounds = SoundPlayer(
+            {
+                "question": str(sound_dir / "question.wav"),
+                "completed": str(sound_dir / "completed.wav"),
+            },
+            lambda: self.muted,
+            self.isActiveWindow,
+        )
+```
+
+In the `elif kind == "event"` branch of `_drain_events`, replace `self._notify()` with signal-driven playback:
+
+```python
+                    signals = self.store.apply_event(server_url, payload)
+                    if signals:
+                        data = payload.get("data") or {}
+                        session_id = str(
+                            data.get("sessionID") or data.get("id") or ""
+                        )
+                        for signal in signals:
+                            sound_kind = (
+                                "question" if signal == "question" else "completed"
+                            )
+                            self.sounds.play(sound_kind, session_id)
+```
+
+Delete the old `_notify()` method and its call: `winsound.MessageBeep` must no longer be used. `SoundPlayer` already suppresses playback when muted or focused and debounces duplicates. Bootstrap and services messages never call `play`.
+
+- [ ] **Step 4: Run tests to verify they pass**
+
+Run: `$env:QT_QPA_PLATFORM="offscreen"; python -m unittest discover -s tests -p "test_*.py" -v`
+
+Expected: all Python tests PASS.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add widget.py tests/test_widget.py
+git commit -m "feat: play question and completion sounds from widget events"
+```
+
+---
+
+### Task 8: Installer, docs, and final verification
 
 **Files:**
 - Modify: `Install-Widget.ps1`, `tests/test_install_script.py`, `README.md`
@@ -870,6 +967,6 @@ git commit -m "docs: verify open chats questions and sounds"
 
 ## Self-Review Checklist (agent uses, not committed steps)
 
-1. Spec coverage: open chats from TUI → Task 4; drop-down → Task 5; question icon → Tasks 1–2; sounds → Tasks 3 and 7; privacy → Tasks 1, 3, 7; installer → Task 7.
+1. Spec coverage: open chats from TUI → Task 4; drop-down → Task 5; question icon → Tasks 1–2; sounds → Tasks 3, 7 and 8; privacy → Tasks 1, 3, 7, 8; installer → Task 8.
 2. Placeholder scan: no unfilled markers, deferred work, or copied-step references remain.
 3. Type consistency: `NavigationSnapshot.tui_instance_id`, `SessionStore.visible_rows(tui_roots)`, `SoundPlayer.play(kind, session_id, now)` are used with the same names in every task.
