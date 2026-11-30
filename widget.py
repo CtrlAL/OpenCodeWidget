@@ -157,12 +157,14 @@ def reduce_event(event: dict[str, Any]) -> dict[str, Any] | None:
     if event_type == "form.created" and isinstance(data.get("form"), dict):
         form = data["form"]
         metadata = form.get("metadata") if isinstance(form.get("metadata"), dict) else {}
-        data = {
-            "id": form.get("id"),
-            "sessionID": form.get("sessionID"),
-        }
+        form_data = {}
+        for key in ("id", "sessionID"):
+            value = form.get(key) or data.get(key)
+            if value is not None:
+                form_data[key] = value
         if metadata.get("kind") == "question":
-            data["kind"] = "question"
+            form_data["kind"] = "question"
+        data = form_data
     reduced = {
         key: value
         for key, value in data.items()
@@ -1326,8 +1328,13 @@ class StatusRing(QWidget):
         self.pulse.setLoopCount(-1)
         self.pulse.valueChanged.connect(self._set_opacity)
 
+        glyph_names = {
+            visual.icon
+            for status in STATUS_COLORS
+            if (visual := indicator_visual(status)).icon
+        }
         self.glyphs: dict[str, SvgIcon] = {}
-        for name in ("check", "triangle-alert", "x"):
+        for name in sorted(glyph_names):
             glyph = SvgIcon(name, AURORA_MUTED, self.GLYPH_SIZE, self)
             offset = (self._size - self.GLYPH_SIZE) // 2
             glyph.move(offset, offset)

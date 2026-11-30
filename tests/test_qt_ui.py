@@ -31,6 +31,7 @@ EXPECTED_ICONS = (
     "check",
     "triangle-alert",
     "terminal",
+    "question-mark",
 )
 
 
@@ -126,6 +127,15 @@ class StatusRingTests(QtTestCase):
         ring.set_status("permission")
         self.assertEqual(ring.status, "permission")
         self.assertNotEqual(ring.orbit.state(), widget.QVariantAnimation.Running)
+
+    def test_question_status_shows_question_mark_glyph(self) -> None:
+        ring = widget.StatusRing()
+        ring.set_status("question")
+        self.assertIn("question-mark", ring.glyphs)
+        self.assertFalse(ring.glyphs["question-mark"].isHidden())
+        for name, glyph in ring.glyphs.items():
+            if name != "question-mark":
+                self.assertTrue(glyph.isHidden())
 
     def test_ring_animations_are_independent(self) -> None:
         first = widget.StatusRing()

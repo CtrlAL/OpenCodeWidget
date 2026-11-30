@@ -108,6 +108,55 @@ class ProtocolTests(unittest.TestCase):
         )
 
 
+    def test_reduce_event_form_created_falls_back_to_top_level_session_id(self):
+        reduced = widget.reduce_event(
+            {
+                "type": "form.created",
+                "data": {
+                    "sessionID": "ses_outer",
+                    "form": {
+                        "id": "form_1",
+                        "metadata": {"kind": "question"},
+                        "prompt": "must never be kept",
+                    },
+                },
+            }
+        )
+        self.assertEqual(
+            reduced,
+            {
+                "type": "form.created",
+                "data": {
+                    "id": "form_1",
+                    "sessionID": "ses_outer",
+                    "kind": "question",
+                },
+            },
+        )
+
+    def test_reduce_event_form_created_drops_non_question_kind(self):
+        reduced = widget.reduce_event(
+            {
+                "type": "form.created",
+                "data": {
+                    "form": {
+                        "id": "form_2",
+                        "sessionID": "ses_1",
+                        "metadata": {"kind": "permission"},
+                        "prompt": "must never be kept",
+                    }
+                },
+            }
+        )
+        self.assertEqual(
+            reduced,
+            {
+                "type": "form.created",
+                "data": {"id": "form_2", "sessionID": "ses_1"},
+            },
+        )
+
+
 class PresentationTests(unittest.TestCase):
     def test_format_duration_clamps_negative_values(self):
         self.assertEqual(widget.format_duration(-10), "00:00")
