@@ -274,11 +274,13 @@ class SessionCardTests(QtTestCase):
         self.assertIn(card.chevron, window.button_targets)
 
         with mock.patch.object(window, "focus_session") as focus:
+            window.eventFilter(card.chevron, self.mouse_press(1, 1))
             window.eventFilter(card.chevron, self.mouse_release())
             focus.assert_not_called()
         self.assertIn(card.key, window.expanded_keys)
 
         with mock.patch.object(window, "focus_session") as focus:
+            window.eventFilter(card.chevron, self.mouse_press(1, 1))
             window.eventFilter(card.chevron, self.mouse_release())
             focus.assert_not_called()
         self.assertNotIn(card.key, window.expanded_keys)
@@ -295,6 +297,7 @@ class SessionCardTests(QtTestCase):
         card = widget.SessionCard(window, row)
 
         with mock.patch.object(window, "focus_session") as focus:
+            window.eventFilter(card.name_label, self.mouse_press(1, 1))
             window.eventFilter(card.name_label, self.mouse_release())
             focus.assert_called_once_with(
                 row.state, tui_id="tui_a", tui_pid=10
@@ -323,6 +326,7 @@ class SessionCardTests(QtTestCase):
         card = widget.SessionCard(window, widget.DisplayRow(state, 0))
 
         with mock.patch.object(window, "focus_session") as focus:
+            window.eventFilter(card.name_label, self.mouse_press(1, 1))
             window.eventFilter(card.name_label, self.mouse_release())
             focus.assert_called_once_with(state, tui_id="tui_own", tui_pid=42)
 
@@ -348,6 +352,7 @@ class SessionCardTests(QtTestCase):
             child_target.key, ("http://127.0.0.1:28894", "ses_child")
         )
         with mock.patch.object(window, "focus_session") as focus:
+            window.eventFilter(child_widget, self.mouse_press(1, 1))
             window.eventFilter(child_widget, self.mouse_release())
             focus.assert_called_once_with(
                 child.state, tui_id="tui_parent", tui_pid=42
@@ -483,6 +488,7 @@ class SessionCardTests(QtTestCase):
         window._resize_for_cards()
         before = window.height()
 
+        window.eventFilter(card.chevron, self.mouse_press(1, 1))
         window.eventFilter(card.chevron, self.mouse_release())
 
         # A transient message lives in the header while cards exist; it must not
@@ -545,12 +551,66 @@ class CardClickStabilityTests(QtTestCase):
         self.assertFalse(window.drag.dragged)
         window.close()
 
+    def test_header_drag_release_over_card_never_focuses(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        card = widget.SessionCard(window, self.make_row("ses_root"))
+
+        with mock.patch.object(window, "focus_session") as focus:
+            window.eventFilter(window.header, self.mouse_press(100, 100))
+            window.eventFilter(window.header, self.mouse_move(130, 120))
+            window.eventFilter(card.name_label, self.mouse_release())
+
+        focus.assert_not_called()
+        window.close()
+
+    def test_press_card_a_release_card_b_does_not_focus(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        row_a = self.make_row("ses_a")
+        row_b = self.make_row("ses_b")
+        card_a = widget.SessionCard(window, row_a)
+        card_b = widget.SessionCard(window, row_b)
+
+        with mock.patch.object(window, "focus_session") as focus:
+            window.eventFilter(card_a.name_label, self.mouse_press(1, 1))
+            window.eventFilter(card_b.name_label, self.mouse_release())
+
+        focus.assert_not_called()
+        window.close()
+
+    def test_same_child_target_press_release_focuses_once(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        server = "http://127.0.0.1:1"
+        window.store.bootstrap(
+            server,
+            [
+                {"id": "ses_root", "title": "Root", "location": {"directory": "C:/p"}},
+                {"id": "ses_child", "parentID": "ses_root", "title": "Child"},
+            ],
+            {"ses_child"},
+            {},
+            {},
+        )
+        row = widget.DisplayRow(window.store.get(server, "ses_root"), 0)
+        card = widget.SessionCard(window, row)
+        window.expanded_keys.add(card.key)
+        card.update_children(window.dropdown_rows(row.state))
+        child_frame = card.child_widgets[0]
+        child_label = child_frame.findChildren(QLabel)[0]
+
+        with mock.patch.object(window, "focus_session") as focus:
+            window.eventFilter(child_frame, self.mouse_press(1, 1))
+            window.eventFilter(child_label, self.mouse_release())
+
+        focus.assert_called_once()
+        window.close()
+
     def test_card_click_does_not_consult_a_stale_drag_flag(self) -> None:
         window = widget.AuroraWindow(autostart=False)
         card = widget.SessionCard(window, self.make_row("ses_root"))
         window.drag.dragged = True
 
         with mock.patch.object(window, "focus_session") as focus:
+            window.eventFilter(card.name_label, self.mouse_press(1, 1))
             window.eventFilter(card.name_label, self.mouse_release())
 
         focus.assert_called_once()
@@ -685,6 +745,7 @@ class ChevronDropdownTests(QtTestCase):
         card = widget.SessionCard(window, row)
         card.update_children(window.dropdown_rows(row.state))
 
+        window.eventFilter(card.chevron, self.mouse_press(1, 1))
         window.eventFilter(card.chevron, self.mouse_release())
         self.assertIn(card.key, window.expanded_keys)
         self.assertEqual(card.chevron_icon.name, "chevron-up")
@@ -694,6 +755,7 @@ class ChevronDropdownTests(QtTestCase):
         )
         self.assertEqual(len(card.child_widgets), 1)
 
+        window.eventFilter(card.chevron, self.mouse_press(1, 1))
         window.eventFilter(card.chevron, self.mouse_release())
         self.assertNotIn(card.key, window.expanded_keys)
         self.assertEqual(card.chevron_icon.name, "chevron-down")
@@ -701,7 +763,7 @@ class ChevronDropdownTests(QtTestCase):
         self.assertEqual(card.child_widgets, [])
         window.close()
 
-    def test_chevron_button_exists_only_with_rows_or_expansion(self) -> None:
+    def test_chevron_button_exists_only_when_rows_available(self) -> None:
         window = widget.AuroraWindow(autostart=False)
         card = widget.SessionCard(window, self.make_row("ses_root"))
         card.update_children([])
@@ -709,13 +771,17 @@ class ChevronDropdownTests(QtTestCase):
         self.assertTrue(card.chevron.isHidden())
 
         row = self.bootstrap(window)
-        card.update_children(window.dropdown_rows(row.state))
+        card.update_children(window.dropdown_rows(row.state), authoritative=True)
         self.assertIn(card.chevron, window.button_targets)
         self.assertFalse(card.chevron.isHidden())
 
         window.expanded_keys.add(card.key)
-        card.update_children([])
-        self.assertIn(card.chevron, window.button_targets)
+        card._had_child_rows = True
+        card.update_children([], authoritative=True)
+        self.assertNotIn(card.key, window.expanded_keys)
+        self.assertNotIn(card.chevron, window.button_targets)
+        self.assertTrue(card.chevron.isHidden())
+        self.assertEqual(card.chevron_icon.name, "chevron-down")
         window.close()
 
     def test_every_child_widget_is_clickable_and_cleanup_is_complete(self) -> None:
@@ -734,6 +800,7 @@ class ChevronDropdownTests(QtTestCase):
             )
         with mock.patch.object(window, "focus_session") as focus:
             for target in row_targets:
+                window.eventFilter(target, self.mouse_press(1, 1))
                 window.eventFilter(target, self.mouse_release())
             self.assertEqual(focus.call_count, len(row_targets))
 
@@ -780,6 +847,9 @@ class ChevronDropdownTests(QtTestCase):
             ],
             [],
         )
+        self.assertNotIn(parent.key, window.expanded_keys)
+        self.assertTrue(parent.chevron.isHidden())
+        self.assertNotIn(parent.chevron, window.button_targets)
         window.close()
 
 
@@ -1036,6 +1106,7 @@ class AuroraWindowTests(QtTestCase):
         key = (server, "root")
         card = window.cards[key]
 
+        window.eventFilter(card.chevron, self.mouse_press(1, 1))
         window.eventFilter(card.chevron, self.mouse_release())
         child_keys = {
             target.key

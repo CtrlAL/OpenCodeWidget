@@ -734,6 +734,14 @@ class TuiRegistration:
 
 
 @dataclass(frozen=True)
+class TuiPollObservation:
+    """One routing poll snapshot tagged with its request-start observation time."""
+
+    tuis: tuple[TuiRegistration, ...]
+    started_at: float
+
+
+@dataclass(frozen=True)
 class NavigationChoice:
     registration: TuiRegistration | None
     reason: str
@@ -753,6 +761,15 @@ class NavigationSnapshot:
     request_id: str
     tui_instance_id: str
     tui_pid: int | None = None
+
+
+@dataclass(frozen=True)
+class RouteAckOverride:
+    """Locally acknowledged route that wins over stale poll observations."""
+
+    current_session_id: str
+    pid: int
+    acked_at: float
 
 
 class RpcError(RuntimeError):
@@ -1289,6 +1306,7 @@ class TuiPollWorker(threading.Thread):
         stop_event: threading.Event,
         generation: str,
         interval: float = TUI_POLL_INTERVAL,
+        clock: Callable[[], float] | None = None,
     ) -> None:
         super().__init__(daemon=True, name=f"OpenCodeTuis-{endpoint.url}")
         self.endpoint = endpoint
@@ -1296,6 +1314,7 @@ class TuiPollWorker(threading.Thread):
         self.stop_event = stop_event
         self.generation = generation
         self.interval = interval
+        self.clock = time.monotonic if clock is None else clock
         self._signature: tuple[tuple[str, int, str | None, str, str], ...] | None = None
 
     def _emit(self, kind: str, payload: Any) -> None:
@@ -1325,15 +1344,17 @@ class TuiPollWorker(threading.Thread):
     def run(self) -> None:
         client = OpenCodeClient(self.endpoint)
         while not self.stop_event.is_set():
+            started_at = self.clock()
             try:
-                tuis = client.list_tuis()
+                tuis = tuple(client.list_tuis())
             except Exception:
                 # Keep the last known registrations; the next success re-bootstrap.
                 self._signature = None
                 self._emit("tuis_error", None)
             else:
+                observation = TuiPollObservation(tuis=tuis, started_at=started_at)
                 signature = self._routing_signature(tuis)
-                self._emit("tuis", tuis)
+                self._emit("tuis", observation)
                 changed = self._signature is None or signature != self._signature
                 self._signature = signature
                 if changed:
@@ -1699,9 +1720,10 @@ class SessionCard(QFrame):
         self.setFixedHeight(CARD_HEIGHT)
         self.setCursor(Qt.PointingHandCursor)
         self.child_widgets: list[QFrame] = []
-        self.child_targets: list[QWidget] = []
+        self.child_target_groups: list[list[QWidget]] = []
         self.child_timer_labels: list[QLabel] = []
         self._children_signature: tuple[tuple[str, str, str], ...] | None = None
+        self._had_child_rows = False
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -1760,13 +1782,16 @@ class SessionCard(QFrame):
 
         self.update(row, time.time(), 0)
 
-    def _sync_chevron(self, rows_available: bool) -> None:
+    def _sync_chevron(self, rows_available: bool, *, authoritative: bool = False) -> None:
         expanded = self.key in self.app.expanded_keys
+        if authoritative and expanded and not rows_available:
+            self.app.expanded_keys.discard(self.key)
+            expanded = False
         self.chevron_icon.set_icon("chevron-up" if expanded else "chevron-down")
         label = COLLAPSE_AGENTS_LABEL if expanded else EXPAND_AGENTS_LABEL
         self.chevron.setToolTip(label)
         self.chevron.setAccessibleName(label)
-        if rows_available or expanded:
+        if rows_available:
             self.app.button_targets[self.chevron] = self.toggle_children
             self.chevron.show()
         else:
@@ -1786,8 +1811,9 @@ class SessionCard(QFrame):
             return format_duration(now - state.run_started)
         return ""
 
-    def update_children(self, rows: list[DisplayRow]) -> None:
-        self._sync_chevron(bool(rows))
+    def update_children(self, rows: list[DisplayRow], *, authoritative: bool = False) -> None:
+        had_active_rows = self._had_child_rows
+        self._sync_chevron(bool(rows), authoritative=authoritative and (rows or had_active_rows))
         effective = rows if self.key in self.app.expanded_keys else []
         signature = tuple(
             (row.session_id, row.state.status, row.state.title) for row in effective
@@ -1795,12 +1821,13 @@ class SessionCard(QFrame):
         if (
             signature == self._children_signature
             and len(self.child_timer_labels) == len(effective)
+            and len(self.child_target_groups) == len(effective)
         ):
             for index, (label, row) in enumerate(
                 zip(self.child_timer_labels, effective)
             ):
                 label.setText(self._timer_text(row.state))
-                for target_widget in self.child_targets[index * 4 : index * 4 + 4]:
+                for target_widget in self.child_target_groups[index]:
                     target = self.app.drag_targets.get(target_widget)
                     if isinstance(target, SessionChildCard):
                         target.row = row
@@ -1809,12 +1836,14 @@ class SessionCard(QFrame):
         layout = self.layout()
         for widget in self.child_widgets:
             layout.removeWidget(widget)
-            for target_widget in self.child_targets_by_row(widget):
+        for group in self.child_target_groups:
+            for target_widget in group:
                 self.app.unregister_card_target(target_widget)
+        for widget in self.child_widgets:
             widget.setParent(None)
             widget.deleteLater()
         self.child_widgets = []
-        self.child_targets = []
+        self.child_target_groups = []
         self.child_timer_labels = []
 
         for row in effective:
@@ -1840,11 +1869,13 @@ class SessionCard(QFrame):
             self.child_timer_labels.append(timer_label)
             child_key = (row.state.server_url, row.session_id)
             card_target = SessionChildCard(row, child_key, self.key)
-            for target_widget in self.child_targets_by_row(child):
+            group = self.child_targets_by_row(child)
+            for target_widget in group:
                 self.app.register_card_target(target_widget, card_target)
-                self.child_targets.append(target_widget)
+            self.child_target_groups.append(group)
 
         self._children_signature = signature
+        self._had_child_rows = bool(effective)
         self.setFixedHeight(
             CARD_HEIGHT + len(self.child_widgets) * DROPDOWN_ROW_HEIGHT
         )
@@ -1919,8 +1950,9 @@ class SessionCard(QFrame):
         return None
 
     def destroy(self) -> None:
-        for widget in self.child_targets:
-            self.app.unregister_card_target(widget)
+        for group in self.child_target_groups:
+            for widget in group:
+                self.app.unregister_card_target(widget)
         for widget in self.targets:
             self.app.unregister_card_target(widget)
         for widget in (self.chevron, self.chevron_icon):
@@ -1969,6 +2001,7 @@ class AuroraWindow(QWidget):
         self.workers: dict[str, EventWorker] = {}
         self.poll_workers: dict[str, TuiPollWorker] = {}
         self.clients: dict[str, OpenCodeClient] = {}
+        self._route_ack_overrides: dict[tuple[str, str], RouteAckOverride] = {}
         self.transient_message = ""
         self._transient_token = ""
         self.muted = False
@@ -1992,6 +2025,7 @@ class AuroraWindow(QWidget):
         self.last_row_count = -1
         self.drag_targets: dict[QWidget, CardTarget | None] = {}
         self.button_targets: dict[QWidget, Any] = {}
+        self._pressed_card_target: CardTarget | None = None
         self._build_ui()
 
         self.drain_timer = QTimer(self)
@@ -2156,6 +2190,7 @@ class AuroraWindow(QWidget):
         if card is None:
             # Only header/logo/title targets own the shared drag tracker.
             if kind == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
+                self._pressed_card_target = None
                 x, y = _global_position(event)
                 self.drag.press(x, y, self.x(), self.y())
                 return True
@@ -2166,22 +2201,27 @@ class AuroraWindow(QWidget):
                     self.move(left, top)
                 return True
             if kind == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton:
+                self._pressed_card_target = None
                 return True
             return super().eventFilter(obj, event)
 
         # Card targets are click/hover only. They never start a drag and never
         # consult a stale drag.dragged left over from a previous header drag.
         if kind == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
+            self._pressed_card_target = card
             return True
         if kind == QEvent.MouseMove and event.buttons() & Qt.LeftButton:
             return True
         if kind == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton:
-            selected = self._clicked_tui(card)
-            self.focus_session(
-                card.row.state,
-                tui_id=selected.tui_instance_id if selected else "",
-                tui_pid=selected.pid if selected else None,
-            )
+            pressed = self._pressed_card_target
+            self._pressed_card_target = None
+            if pressed is card:
+                selected = self._clicked_tui(card)
+                self.focus_session(
+                    card.row.state,
+                    tui_id=selected.tui_instance_id if selected else "",
+                    tui_pid=selected.pid if selected else None,
+                )
             return True
         return super().eventFilter(obj, event)
 
@@ -2224,6 +2264,14 @@ class AuroraWindow(QWidget):
         self.clients.pop(server_url, None)
         self.worker_generations.pop(server_url, None)
         self.connection_sticky.pop(server_url, None)
+        self._clear_route_ack_overrides(server_url)
+
+    def _clear_route_ack_overrides(self, server_url: str) -> None:
+        self._route_ack_overrides = {
+            key: value
+            for key, value in self._route_ack_overrides.items()
+            if key[0] != server_url
+        }
 
     def _refresh_connection_message(self) -> None:
         """Resolve sticky statuses per server instead of overwriting them."""
@@ -2278,7 +2326,10 @@ class AuroraWindow(QWidget):
                             self._start_worker(endpoint)
                     self._refresh_connection_message()
                 elif kind == "tuis":
-                    incoming = list(payload)
+                    observation = self._normalize_tui_observation(payload)
+                    incoming = self._apply_route_ack_overrides(
+                        server_url, observation.tuis, observation.started_at
+                    )
                     self.tui_roots = [
                         registration
                         for registration in self.tui_roots
@@ -2335,6 +2386,90 @@ class AuroraWindow(QWidget):
             pass
         self._render()
 
+    @staticmethod
+    def _normalize_tui_observation(payload: Any) -> TuiPollObservation:
+        if isinstance(payload, TuiPollObservation):
+            return payload
+        if (
+            isinstance(payload, tuple)
+            and len(payload) == 2
+            and isinstance(payload[1], (int, float))
+        ):
+            tuis, started_at = payload
+            return TuiPollObservation(tuple(tuis), float(started_at))
+        # Compatibility for explicit 3-field UI/test injections; production polls
+        # always carry an observation marker.
+        return TuiPollObservation(tuple(payload), float("inf"))
+
+    def _apply_route_ack_overrides(
+        self,
+        server_url: str,
+        registrations: Iterable[TuiRegistration],
+        started_at: float,
+    ) -> list[TuiRegistration]:
+        incoming = list(registrations)
+        incoming_keys = {
+            (registration.server_url or server_url, registration.tui_instance_id)
+            for registration in incoming
+        }
+        for key in list(self._route_ack_overrides):
+            if key[0] == server_url and key not in incoming_keys:
+                if started_at > self._route_ack_overrides[key].acked_at:
+                    self._route_ack_overrides.pop(key, None)
+
+        resolved: list[TuiRegistration] = []
+        for registration in incoming:
+            key = (registration.server_url or server_url, registration.tui_instance_id)
+            override = self._route_ack_overrides.get(key)
+            if override is None:
+                resolved.append(registration)
+                continue
+            if started_at <= override.acked_at:
+                resolved.append(
+                    dataclasses.replace(
+                        registration,
+                        current_session_id=override.current_session_id,
+                        pid=override.pid,
+                    )
+                )
+                continue
+            self._route_ack_overrides.pop(key, None)
+            resolved.append(registration)
+
+        # A post-ACK old poll must not erase a locally acknowledged registration.
+        if started_at <= max(
+            (
+                override.acked_at
+                for (override_server, _), override in self._route_ack_overrides.items()
+                if override_server == server_url
+            ),
+            default=float("-inf"),
+        ):
+            present = {
+                (item.server_url or server_url, item.tui_instance_id) for item in resolved
+            }
+            for key, override in self._route_ack_overrides.items():
+                if key[0] != server_url or key in present:
+                    continue
+                previous = next(
+                    (
+                        item
+                        for item in self.tui_roots
+                        if (item.server_url or server_url, item.tui_instance_id) == key
+                    ),
+                    None,
+                )
+                if previous is None:
+                    continue
+                resolved.append(
+                    dataclasses.replace(
+                        previous,
+                        current_session_id=override.current_session_id,
+                        pid=override.pid,
+                    )
+                )
+        return resolved
+
     def _tick(self) -> None:
         # Text timers refresh here; ring animation lives entirely in StatusRing.
         self._render()
@@ -2385,7 +2520,7 @@ class AuroraWindow(QWidget):
             key = (row.state.server_url, row.session_id)
             if key in card_keys or key not in previous_card_keys:
                 continue
-            if row.state.status in {"idle", "completed"}:
+            if row.state.status == "idle":
                 continue
             parent_key = (
                 (row.state.server_url, row.state.parent_id)
@@ -2443,7 +2578,7 @@ class AuroraWindow(QWidget):
         for key in requested:
             card = self.cards[key]
             card.update(rows_by_key[key], now, 0)
-            card.update_children(children_by_key[key])
+            card.update_children(children_by_key[key], authoritative=True)
 
         message = self.transient_message or (
             self.connection_message if not card_rows else ""
@@ -2541,11 +2676,12 @@ class AuroraWindow(QWidget):
             if match:
                 tui_pid = match.pid
         root = self._root_session(state)
+        directory = state.directory or root.directory
         snapshot = NavigationSnapshot(
             client=self.clients.get(state.server_url),
             server_url=state.server_url,
             session_id=state.session_id,
-            directory=state.directory,
+            directory=directory,
             root_session_id=root.session_id,
             root_directory=root.directory,
             title=state.title,
@@ -2633,10 +2769,11 @@ class AuroraWindow(QWidget):
             if window is not None:
                 route = (selected, window)
         if route is None:
+            effective_directory = snapshot.directory or snapshot.root_directory
             route = choose_focusable_registration(
                 registrations,
                 resolve,
-                directory=snapshot.directory,
+                directory=effective_directory,
                 server_url=snapshot.server_url,
             )
 
@@ -2694,8 +2831,17 @@ class AuroraWindow(QWidget):
                 activated = False
         # The ack from selectSession is authoritative for routing metadata even
         # when the OS refuses to bring the acknowledged window to the front.
-        if route_ok:
+        if route_ok and snapshot is not None:
             self._update_routed_registration(snapshot, tui_pid)
+            ack_pid = tui_pid if tui_pid is not None else snapshot.tui_pid
+            if ack_pid is not None and snapshot.tui_instance_id:
+                self._route_ack_overrides[
+                    (snapshot.server_url, snapshot.tui_instance_id)
+                ] = RouteAckOverride(
+                    current_session_id=snapshot.session_id,
+                    pid=ack_pid,
+                    acked_at=time.monotonic(),
+                )
         success = route_ok and activated
         self._show_transient(
             NAVIGATION_SUCCESS_MESSAGE if success else NAVIGATION_FAILURE_MESSAGE

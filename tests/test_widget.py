@@ -1296,18 +1296,18 @@ class NavigationThreadingTests(unittest.TestCase):
         self.assertEqual(self.window.connection_message, "Переподключение…")
         self.assertEqual(self.window.tui_roots, [own, other])
 
-        self.window.events.put(("tuis", other_server, [other]))
+        self.window.events.put(("tuis", other_server, widget.TuiPollObservation((other,), 1.0)))
         with mock.patch.object(self.window, "_render"):
             self.window._drain_events()
         self.assertEqual(self.window.connection_message, "Переподключение…")
 
-        self.window.events.put(("tuis", self.server, [own_new]))
+        self.window.events.put(("tuis", self.server, widget.TuiPollObservation((own_new,), 2.0)))
         with mock.patch.object(self.window, "_render"):
             self.window._drain_events()
         self.assertEqual(self.window.connection_message, "")
         self.assertEqual(self.window.tui_roots, [other, own_new])
 
-        self.window.events.put(("tuis", self.server, []))
+        self.window.events.put(("tuis", self.server, widget.TuiPollObservation((), 3.0)))
         with mock.patch.object(self.window, "_render"):
             self.window._drain_events()
         self.assertEqual(
@@ -1343,7 +1343,7 @@ class NavigationThreadingTests(unittest.TestCase):
             self.window.connection_message, widget.CONNECTION_RECONNECT_MESSAGE
         )
 
-        self.window.events.put(("tuis", self.server, [a_root]))
+        self.window.events.put(("tuis", self.server, widget.TuiPollObservation((a_root,), 1.0)))
         with mock.patch.object(self.window, "_render"):
             self.window._drain_events()
         self.assertEqual(self.window.connection_sticky[self.server], "")
@@ -1355,7 +1355,9 @@ class NavigationThreadingTests(unittest.TestCase):
             self.window.connection_message, widget.CONNECTION_RECONNECT_MESSAGE
         )
 
-        self.window.events.put(("tuis", self.other_server, [b_root]))
+        self.window.events.put(
+            ("tuis", self.other_server, widget.TuiPollObservation((b_root,), 2.0))
+        )
         with mock.patch.object(self.window, "_render"):
             self.window._drain_events()
         self.assertEqual(self.window.connection_sticky[self.server], "")
@@ -1375,7 +1377,9 @@ class NavigationThreadingTests(unittest.TestCase):
         self.assertEqual(self.window.tui_roots, known)
 
     def test_empty_tuis_then_bootstrap_keeps_plugin_message(self) -> None:
-        self.window.events.put(("tuis", self.server, []))
+        self.window.events.put(
+            ("tuis", self.server, widget.TuiPollObservation((), 1.0))
+        )
         self.window.events.put(("bootstrap", self.server, ([], set(), {}, {})))
         with mock.patch.object(self.window, "_render"):
             self.window._drain_events()
@@ -1388,7 +1392,9 @@ class NavigationThreadingTests(unittest.TestCase):
             widget.TuiRegistration("tui_a", 10, r"F:\Projects\Alpha", "ses_child")
         ]
         self.window.connection_message = "Переподключение…"
-        self.window.events.put(("tuis", self.server, tuis))
+        self.window.events.put(
+            ("tuis", self.server, widget.TuiPollObservation(tuple(tuis), 1.0))
+        )
         self.window.events.put(("bootstrap", self.server, ([], set(), {}, {})))
         with mock.patch.object(self.window, "_render"):
             self.window._drain_events()
@@ -1406,7 +1412,9 @@ class NavigationThreadingTests(unittest.TestCase):
             "tui_new", 30, r"F:\Projects\Alpha", "ses_child", self.server
         )
         self.window.tui_roots = [old_own, other]
-        self.window.events.put(("tuis", self.server, [incoming]))
+        self.window.events.put(
+            ("tuis", self.server, widget.TuiPollObservation((incoming,), 1.0))
+        )
 
         with mock.patch.object(self.window, "_render"):
             self.window._drain_events()
@@ -1714,7 +1722,7 @@ class NavigationThreadingTests(unittest.TestCase):
             self.window.events.put((kind, stale, payload, old_generation))
 
         queue_old("tuis_error", None)
-        queue_old("tuis", [ghost_root])
+        queue_old("tuis", widget.TuiPollObservation((ghost_root,), float("inf")))
         queue_old("bootstrap", ([{"id": "ses_ghost"}], set(), {}, {}))
         queue_old(
             "event",
@@ -1744,7 +1752,7 @@ class NavigationThreadingTests(unittest.TestCase):
         current_root = widget.TuiRegistration(
             "tui_current", 10, r"F:\Projects\Current", "ses_current", stale
         )
-        queue_current("tuis", [current_root])
+        queue_current("tuis", widget.TuiPollObservation((current_root,), 1.0))
         with mock.patch.object(self.window, "_render"):
             self.window._drain_events()
         self.assertEqual(self.window.tui_roots, [current_root])
@@ -1996,6 +2004,36 @@ class NavigationThreadingTests(unittest.TestCase):
         self.assertEqual((tui_pid, hwnd), (4242, 99))
         self.assertEqual(routed.tui_instance_id, "tui_visible")
         self.assertEqual(routed.tui_pid, 4242)
+
+    def test_worker_routes_child_with_empty_directory_using_root_directory(self) -> None:
+        snapshot = self._captured_snapshot(tui_id="", tui_pid=None)
+        snapshot = dataclasses.replace(snapshot, directory="")
+        client = mock.Mock()
+        client.list_tuis.return_value = [
+            widget.TuiRegistration(
+                "tui_visible", 4242, r"F:\Projects\Alpha", "ses_root", self.server
+            )
+        ]
+        snapshot = dataclasses.replace(snapshot, client=client)
+        processes = [
+            widget.ProcessInfo(4242, 30, "opencode.exe", ""),
+            widget.ProcessInfo(30, 1, "WindowsTerminal.exe", ""),
+        ]
+        windows = [widget.WindowInfo(99, 30, "Alpha - Windows Terminal")]
+        with (
+            mock.patch.object(widget, "list_processes", return_value=processes),
+            mock.patch.object(widget, "list_windows", return_value=windows),
+            self._forbid_process_creation(),
+        ):
+            self.window._navigate_to_session(snapshot)
+
+        client.select_session.assert_called_once_with(
+            "tui_visible", "ses_child", snapshot.request_id
+        )
+        _, _, payload = self.window.events.get_nowait()
+        routed, tui_pid, hwnd, message = payload
+        self.assertEqual(message, "")
+        self.assertEqual((routed.tui_instance_id, tui_pid, hwnd), ("tui_visible", 4242, 99))
 
     def test_worker_rejects_empty_tui_id_without_a_focusable_tui(self) -> None:
         snapshot = self._captured_snapshot(tui_id="", tui_pid=None)
@@ -2287,7 +2325,7 @@ class NavigationThreadingTests(unittest.TestCase):
     def test_apply_navigation_failure_never_mutates_roots(self) -> None:
         self.window.tui_roots = [
             widget.TuiRegistration(
-                "tui_a", 999, r"F:\Projects\Alpha", "ses_child", self.server
+                "tui_a", 999, r"F:\Projects\Alpha", "ses_other", self.server
             )
         ]
         snapshot = self._route_to_root_snapshot(tui_id="tui_a", tui_pid=10)
@@ -2298,6 +2336,7 @@ class NavigationThreadingTests(unittest.TestCase):
             )
         show.assert_called_once_with(widget.NAVIGATION_FAILURE_MESSAGE)
         self.assertEqual(self.window.tui_roots, before)
+        self.assertEqual(self.window.tui_roots[0].current_session_id, "ses_other")
 
     def test_apply_navigation_keeps_acknowledged_route_when_focus_fails(self) -> None:
         self.window.tui_roots = [
@@ -2315,6 +2354,104 @@ class NavigationThreadingTests(unittest.TestCase):
         show.assert_called_once_with(widget.NAVIGATION_FAILURE_MESSAGE)
         routed = self.window.tui_roots[0]
         self.assertEqual((routed.current_session_id, routed.pid), ("ses_root", 10))
+
+    def test_stale_poll_cannot_rollback_or_remove_acknowledged_route(self) -> None:
+        self.window.tui_roots = [
+            widget.TuiRegistration("tui_a", 10, "C:/p", "ses_child", self.server)
+        ]
+        snapshot = self._route_to_root_snapshot(tui_id="tui_a", tui_pid=10)
+        with mock.patch.object(widget.time, "monotonic", return_value=100.0):
+            self.window._apply_navigation(snapshot, 10, 99, "")
+
+        stale = widget.TuiPollObservation(
+            (
+                widget.TuiRegistration(
+                    "tui_a", 10, "C:/p", "ses_child", self.server
+                ),
+            ),
+            99.0,
+        )
+        self.window.events.put(("tuis", self.server, stale))
+        with mock.patch.object(self.window, "_render"):
+            self.window._drain_events()
+        routed = next(
+            item for item in self.window.tui_roots if item.tui_instance_id == "tui_a"
+        )
+        self.assertEqual(routed.current_session_id, "ses_root")
+
+        stale_missing = widget.TuiPollObservation((), 99.5)
+        self.window.events.put(("tuis", self.server, stale_missing))
+        with mock.patch.object(self.window, "_render"):
+            self.window._drain_events()
+        routed = next(
+            item for item in self.window.tui_roots if item.tui_instance_id == "tui_a"
+        )
+        self.assertEqual(routed.current_session_id, "ses_root")
+
+    def test_newer_poll_takes_authority_after_ack(self) -> None:
+        self.window.tui_roots = [
+            widget.TuiRegistration("tui_a", 10, "C:/p", "ses_child", self.server)
+        ]
+        snapshot = self._route_to_root_snapshot(tui_id="tui_a", tui_pid=10)
+        with mock.patch.object(widget.time, "monotonic", return_value=100.0):
+            self.window._apply_navigation(snapshot, 10, 99, "")
+
+        authoritative = widget.TuiPollObservation(
+            (widget.TuiRegistration("tui_a", 11, "C:/p", "ses_other", self.server),),
+            101.0,
+        )
+        self.window.events.put(("tuis", self.server, authoritative))
+        with mock.patch.object(self.window, "_render"):
+            self.window._drain_events()
+        routed = next(
+            item for item in self.window.tui_roots if item.tui_instance_id == "tui_a"
+        )
+        self.assertEqual((routed.current_session_id, routed.pid), ("ses_other", 11))
+
+        disappeared = widget.TuiPollObservation((), 102.0)
+        self.window.events.put(("tuis", self.server, disappeared))
+        with mock.patch.object(self.window, "_render"):
+            self.window._drain_events()
+        self.assertFalse(
+            any(item.tui_instance_id == "tui_a" for item in self.window.tui_roots)
+        )
+
+    def test_route_ack_overrides_are_scoped_and_cleared_on_retirement(self) -> None:
+        self.window.active_service_urls = {self.server, self.other_server}
+        self.window.tui_roots = [
+            widget.TuiRegistration("tui_a", 10, "C:/p", "ses_child", self.server),
+            widget.TuiRegistration(
+                "tui_b", 20, "C:/p", "ses_child", self.other_server
+            ),
+        ]
+        snap_a = self._route_to_root_snapshot(tui_id="tui_a", tui_pid=10)
+        snap_b = dataclasses.replace(
+            self._route_to_root_snapshot(tui_id="tui_b", tui_pid=20),
+            server_url=self.other_server,
+        )
+        with mock.patch.object(widget.time, "monotonic", side_effect=[100.0, 100.0]):
+            self.window._apply_navigation(snap_a, 10, 99, "")
+            self.window._apply_navigation(snap_b, 20, 99, "")
+
+        stale_other = widget.TuiPollObservation(
+            (widget.TuiRegistration("tui_b", 20, "C:/p", "ses_old", self.other_server),),
+            99.0,
+        )
+        self.window.events.put(("tuis", self.other_server, stale_other))
+        with mock.patch.object(self.window, "_render"):
+            self.window._drain_events()
+        tui_b = next(
+            item for item in self.window.tui_roots if item.tui_instance_id == "tui_b"
+        )
+        self.assertEqual(tui_b.current_session_id, "ses_root")
+
+        self.window.events.put(("services", "", [widget.ServiceEndpoint(self.other_server, "s")]))
+        with mock.patch.object(self.window, "_render"):
+            self.window._drain_events()
+        self.assertNotIn(
+            (self.server, "tui_a"), self.window._route_ack_overrides
+        )
+        self.assertIn((self.other_server, "tui_b"), self.window._route_ack_overrides)
 
     def test_apply_navigation_only_activates_the_queued_hwnd(self) -> None:
         snapshot = self._captured_snapshot()
