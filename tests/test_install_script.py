@@ -358,16 +358,20 @@ class DocumentationTests(unittest.TestCase):
 
     def test_readme_documents_privacy_guarantees(self) -> None:
         source = read(README).lower()
+        compact = " ".join(source.split())
         self.assertIn("credentials", source)
         self.assertIn("conversation content", source)
         self.assertRegex(source, r"never (log|store|retain)")
         self.assertRegex(
-            source,
-            r"sse events are reduced[^.\n]{0,160}routing/status metadata",
+            compact,
+            r"sse events are reduced[^.]{0,160}"
+            r"routing and status metadata needed[^.]{0,160}display/navigation",
         )
-        for fragment in ("prompts", "tool payloads", "permission resources", "dropped"):
-            with self.subTest(fragment=fragment):
-                self.assertIn(fragment, source)
+        self.assertRegex(
+            compact,
+            r"prompts[^.]{0,120}tool payloads[^.]{0,120}"
+            r"permission resources[^.]{0,80}dropped",
+        )
 
     def test_readme_documents_exact_switch_fallback_and_one_time_tui_restart(self) -> None:
         source = read(README).lower()
@@ -379,7 +383,9 @@ class DocumentationTests(unittest.TestCase):
     def test_readme_documents_open_chats_questions_and_sounds(self) -> None:
         source = read(README)
         heading = re.search(
-            r"(?mi)^##\s+Открытые чаты, вопросы и звуки\s*$", source
+            r"(?mi)^##\s+[^\n]*(?:open|открыт)[^\n]{0,80}"
+            r"(?:questions|вопрос)[^\n]{0,80}(?:sounds|звук)[^\n]*$",
+            source,
         )
         self.assertIsNotNone(heading, "README lacks the expected Russian section")
         tail = source[heading.start() :]
@@ -423,14 +429,27 @@ class DocumentationTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertRegex(text, pattern, name)
 
-        self.assertNotIn("needs permission", source.lower())
-        permission_sound = re.compile(
-            r"(?i)(?:permission|разрешени)[^.\n]{0,80}"
-            r"(?:звук|играет|воспроизводит|звучит|play|sound)"
-            r"|(?:звук|играет|воспроизводит|звучит|play|sound)[^.\n]{0,80}"
-            r"(?:permission|разрешени)"
+        sound_bullet = re.search(
+            r"(?mi)^[ \t]*-[^\n]*question\.wav[^\n]*completed\.wav[^\n]*(?:\n"
+            r"[ \t]+[^\n]*)*",
+            section,
         )
-        self.assertIsNone(permission_sound.search(source), "permission sound claim")
+        self.assertIsNotNone(sound_bullet, "README lacks the combined sound bullet")
+        sound_text = sound_bullet.group(0).lower()
+        self.assertNotRegex(sound_text, r"permission|разреш")
+
+        self.assertNotIn("needs permission", text)
+        permission_sound = re.compile(
+            r"(?:permission|разрешени)[^.\n]{0,200}"
+            r"(?:звук|играет|играть|воспроизводит|звучит|play|sound)"
+            r"|(?:звук|играет|играть|воспроизводит|звучит|play|sound)[^.\n]{0,200}"
+            r"(?:permission|разрешени)"
+            r"|(?:нужна|требуется)[^.\n]{0,40}permission"
+            r"|запрос разрешения[^.\n]{0,200}(?:звук|играет|играть|звучит)"
+        )
+        self.assertIsNone(
+            permission_sound.search(text), "README claims a permission sound"
+        )
 
     def test_readme_documents_diagnostics(self) -> None:
         source = read(README)
@@ -440,13 +459,18 @@ class DocumentationTests(unittest.TestCase):
             "QT_QPA_PLATFORM=offscreen",
             "python -m unittest discover -s tests",
             "npm test --prefix plugin",
-            "question",
-            "tui_count",
             "Точный переход выполнен",
             "Точный переход недоступен",
         ):
             with self.subTest(fragment=fragment):
                 self.assertIn(fragment, source)
+        snapshot = re.search(
+            r"(?ims)^the snapshot contains\b.*?(?=\n\s*\n|(?m:^#+\s))", source
+        )
+        self.assertIsNotNone(snapshot, "README lacks the snapshot paragraph")
+        paragraph = snapshot.group(0)
+        self.assertRegex(paragraph, r"`question`[^.\n]{0,120}(?:pending|ожида)")
+        self.assertIn("`tui_count`", paragraph)
 
     def test_requirements_use_the_supported_pyside6_range(self) -> None:
         self.assertIn("PySide6>=6.8,<7", read(REQUIREMENTS))

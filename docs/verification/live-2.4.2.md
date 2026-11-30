@@ -73,8 +73,8 @@ or headless automation run in this worktree.
 
 - Python suite with headless Qt (PowerShell):
   `$env:QT_QPA_PLATFORM = "offscreen"; python -m unittest discover -s tests -p "test_*.py" -v`
-  — 137 tests, all passing. The new test distinguishes an explicit empty TUI
-  scope from an omitted `tuis` argument.
+  — 138 tests, all passing. The new tests distinguish an explicit empty TUI
+  scope from an omitted `tuis` argument and check per-server root scoping.
 - Plugin suite: `npm test --prefix plugin` — 23 tests, all passing.
 - `python -m py_compile widget.py` — exit 0, no output.
 - `git diff --check` — exit 0, no output.
@@ -85,13 +85,17 @@ Static/automated evidence for the new behavior:
   session IDs as `root_ids`; `bootstrap()` loads the union of `active_ids` and
   those `root_ids`; `visible_rows(tui_roots)` then limits top-level cards to
   live registrations. `visible_rows(None)` keeps legacy retention for older
-  callers, while an explicitly empty iterable yields no cards. A `tuis_error`
-  leaves `tui_roots` intact. Covered by
+  callers, while an explicitly empty iterable yields no cards. Roots with a
+  known `server_url` are matched by `(server_url, session_id)` so identical
+  session IDs on two servers cannot cross over; legacy registrations with an
+  empty `server_url` still match by session ID. A `tuis_error` leaves
+  `tui_roots` intact. Covered by
   `test_visible_rows_use_tui_current_sessions_as_roots`,
   `test_visible_rows_with_tui_without_current_session_hides_active_sessions`,
   `test_visible_rows_keeps_ancestors_for_tui_on_child_session`,
   `test_bootstrap_fetches_tui_roots_even_when_idle` (idle TUI sessions remain
   visible), `test_visible_rows_distinguishes_explicit_empty_tuis_from_omitted`,
+  `test_visible_rows_scopes_tui_root_to_its_server`,
   `test_tuis_error_keeps_known_roots_and_reports_reconnecting`, and
   `test_worker_emits_tuis_error_when_list_tuis_fails`.
 - Drop-down and navigation: `SessionStore.active_descendants` plus
@@ -137,12 +141,17 @@ Static/automated evidence for the new behavior:
   `test_safe_snapshot_reports_question_and_tui_count_without_routing_details`,
   `test_safe_snapshot_counts_tuis_only_for_their_server`, and
   `test_dump_state_uses_fresh_tuis_and_suppresses_rpc_errors`.
-- Documentation tests now locate the exact Russian section heading, assert the
-  `?`/pending-question wording, both sound names with their purposes,
-  mute/focus suppression, active/waiting subagents, the one-time TUI restart,
-  `question`/`tui_count` diagnostics, and the exact neutral navigation phrases.
-  They also reject `needs permission` and permission-sound claims without
-  forbidding permission as a visual status.
+- Documentation tests locate the Russian section by distinctive
+  open/questions/sounds tokens, assert the `?`/pending-question wording, both
+  sound names with their purposes, mute/focus suppression, active/waiting
+  subagents, the one-time TUI restart, and the exact neutral navigation
+  phrases. They inspect the combined sound bullet and reject `permission` or
+  `разреш` there, reject `needs permission` and natural permission-sound
+  phrases within 200 characters in the section, and still allow permission as
+  a visual status. The snapshot paragraph must contain backticked `question`
+  with pending meaning and separate `tui_count`. The privacy line is asserted
+  as non-exhaustive routing/status metadata with prompts, tool payloads, and
+  permission resources dropped.
 - Installer: `Copy-Runtime` copies `assets` with `Copy-Item -Recurse -Force`.
   Static recursion is covered by
   `test_bundles_sounds_and_copies_assets_recursively`; the strengthened

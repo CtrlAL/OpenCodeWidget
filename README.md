@@ -105,9 +105,9 @@ An acknowledged exact switch shows `Точный переход выполнен
 - Basic-auth credentials stay in memory. The widget never logs them, never
   reads them from disk for display, and the installer does not print
   configuration contents.
-- SSE events are reduced immediately to routing/status metadata (IDs, session
-  IDs, status, tool names, timestamps); prompts, tool payloads, and
-  permission resources are dropped before they reach the queue.
+- SSE events are reduced immediately to routing and status metadata needed for
+  display/navigation; prompts, tool payloads, and permission resources are
+  dropped before they reach the queue.
 - Responses, environment variables, and conversation content are never logged
   or stored.
 - The plugin keeps only in-memory routing metadata: TUI instance ID, process
@@ -135,9 +135,8 @@ Print a privacy-safe state snapshot:
 "$HOME\.config\opencode\widget\.venv\Scripts\python.exe" "$HOME\.config\opencode\widget\widget.py" --dump-state
 ```
 
-The snapshot contains only server port, session ID, project basename, state,
-tool name, parent session ID, plus two privacy-safe fields: `question` (a
-question is pending) and `tui_count` (how many registered TUIs are on that
+The snapshot contains only routing/status fields, plus two privacy-safe fields:
+`question` (a question is pending) and `tui_count` (registered TUIs on that
 session). It never includes full paths, conversation content, credentials, or
 answers.
 

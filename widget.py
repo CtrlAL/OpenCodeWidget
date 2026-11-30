@@ -587,20 +587,42 @@ class SessionStore:
     def visible_rows(
         self, tuis: Iterable[TuiRegistration] | None = None, now: float | None = None
     ) -> list[DisplayRow]:
+        """Return rows visible through TUI routing metadata.
+
+        ``None`` intentionally keeps legacy retention for callers that omit
+        ``tuis``; any explicit iterable, including an empty one, is a strict
+        TUI scope. Roots are matched by ``(server_url, session_id)``; an empty
+        registration server URL matches that session ID on any server.
+        """
         now = time.time() if now is None else now
         legacy_scope = tuis is None
         tui_list = [] if legacy_scope else list(tuis)
         has_tuis = not legacy_scope
-        root_ids = {
-            registration.current_session_id
+        root_keys = {
+            (registration.server_url, registration.current_session_id)
             for registration in tui_list
             if registration.current_session_id
+        }
+        legacy_root_ids = {
+            registration.current_session_id
+            for registration in tui_list
+            if registration.current_session_id and not registration.server_url
         }
         visible: set[tuple[str, str]] = set()
         for key, state in self._sessions.items():
             if has_tuis:
-                is_open_root = state.session_id in root_ids
-                if not (is_open_root or self._has_open_ancestor(state, root_ids)):
+                relevant_root_ids = {
+                    session_id
+                    for server_url, session_id in root_keys
+                    if server_url == state.server_url
+                } | legacy_root_ids
+                is_open_root = (
+                    state.server_url,
+                    state.session_id,
+                ) in root_keys or state.session_id in legacy_root_ids
+                if not (
+                    is_open_root or self._has_open_ancestor(state, relevant_root_ids)
+                ):
                     continue
             elif not (
                 state.status != "idle"

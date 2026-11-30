@@ -364,6 +364,26 @@ class SessionStoreTests(unittest.TestCase):
         tuis = [widget.TuiRegistration("tui_1", 10, "C:/p", None)]
         self.assertEqual(self.store.visible_rows(tuis), [])
 
+    def test_visible_rows_scopes_tui_root_to_its_server(self):
+        other_server = "http://127.0.0.1:28895"
+        session = {"id": "ses_shared", "title": "Shared", "time": {}}
+        self.store.bootstrap(
+            self.server, [session], set(), {}, {}
+        )
+        self.store.bootstrap(
+            other_server, [dict(session)], set(), {}, {}
+        )
+        registration = widget.TuiRegistration(
+            "tui_a", 10, "C:/p", "ses_shared", self.server
+        )
+
+        rows = self.store.visible_rows([registration])
+
+        self.assertEqual(
+            [(row.state.server_url, row.session_id) for row in rows],
+            [(self.server, "ses_shared")],
+        )
+
     def test_visible_rows_distinguishes_explicit_empty_tuis_from_omitted(self):
         now = time.time()
         self.store.bootstrap(
