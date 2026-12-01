@@ -541,6 +541,89 @@ class SessionStoreTests(unittest.TestCase):
             {"permission_1"},
         )
 
+    def test_idle_tombstone_clears_when_a_new_busy_cycle_starts(self):
+        opened = widget.TuiRegistration(
+            "tui_1",
+            10,
+            "C:/p",
+            "ses_cycle",
+            self.server,
+            open_session_ids=("ses_cycle",),
+        )
+        for event in (
+            {
+                "type": "session.status",
+                "data": {"sessionID": "ses_cycle", "status": "busy"},
+            },
+            {
+                "type": "form.created",
+                "data": {
+                    "id": "form_cycle",
+                    "sessionID": "ses_cycle",
+                    "kind": "question",
+                },
+            },
+        ):
+            self.store.apply_event(self.server, event)
+        self.store.visible_rows([opened])
+        self.store.apply_event(
+            self.server,
+            {
+                "type": "session.status",
+                "data": {"sessionID": "ses_cycle", "status": "idle"},
+            },
+        )
+        self.store.apply_event(
+            self.server,
+            {
+                "type": "session.status",
+                "data": {"sessionID": "ses_cycle", "status": "busy"},
+            },
+        )
+
+        self.assertEqual(
+            [row.session_id for row in self.store.visible_rows([])],
+            ["ses_cycle"],
+        )
+
+    def test_idle_tombstone_does_not_survive_closed_reopen_cycle(self):
+        opened = widget.TuiRegistration(
+            "tui_1",
+            10,
+            "C:/p",
+            "ses_reopen",
+            self.server,
+            open_session_ids=("ses_reopen",),
+        )
+        self.store.apply_event(
+            self.server,
+            {
+                "type": "form.created",
+                "data": {
+                    "id": "form_reopen",
+                    "sessionID": "ses_reopen",
+                    "kind": "question",
+                },
+            },
+        )
+        self.store.visible_rows([opened])
+        self.store.visible_rows([])
+        self.store.apply_event(
+            self.server,
+            {
+                "type": "session.status",
+                "data": {"sessionID": "ses_reopen", "status": "idle"},
+            },
+        )
+        self.assertEqual(self.store.visible_rows([]), [])
+
+        self.store.visible_rows([opened])
+
+        self.assertEqual(
+            [row.session_id for row in self.store.visible_rows([])],
+            ["ses_reopen"],
+        )
+
     def test_active_descendants_whitelist_excludes_idle_and_error_even_if_open(self):
         child_ids = {
             "busy": "child_busy",
@@ -1519,6 +1602,144 @@ class NavigationThreadingTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.window.close()
+
+    def _assert_waiting_root_closes_on_idle_in_one_drain(
+        self, waiting_kind: str, order: tuple[str, str]
+    ) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        try:
+            window.active_service_urls = {self.server}
+            registration = widget.TuiRegistration(
+                "tui_race",
+                4242,
+                r"C:\Synthetic\Project",
+                "ses_race",
+                self.server,
+                open_session_ids=("ses_race",),
+            )
+            window.tui_roots = [registration]
+            window.store.apply_event(
+                self.server,
+                {
+                    "type": "session.status",
+                    "data": {"sessionID": "ses_race", "status": "busy"},
+                },
+            )
+            if waiting_kind == "question":
+                waiting_event = {
+                    "type": "form.created",
+                    "data": {
+                        "id": "form_1",
+                        "sessionID": "ses_race",
+                        "kind": "question",
+                    },
+                }
+            else:
+                waiting_event = {
+                    "type": "permission.asked",
+                    "data": {
+                        "id": "permission_1",
+                        "sessionID": "ses_race",
+                    },
+                }
+            window.store.apply_event(self.server, waiting_event)
+            window._render()
+            self.assertIn((self.server, "ses_race"), window.cards)
+
+            queued = {
+                "close": (
+                    "tuis",
+                    self.server,
+                    widget.TuiPollObservation((), 1.0),
+                ),
+                "idle": (
+                    "event",
+                    self.server,
+                    {
+                        "type": "session.status",
+                        "data": {
+                            "sessionID": "ses_race",
+                            "status": "idle",
+                        },
+                    },
+                ),
+            }
+            for kind in order:
+                window.events.put(queued[kind])
+
+            with mock.patch.object(window.sounds, "play"):
+                window._drain_events()
+
+            self.assertNotIn((self.server, "ses_race"), window.cards)
+            state = window.store.get(self.server, "ses_race")
+            if waiting_kind == "question":
+                self.assertEqual(state.pending_questions, {"form_1"})
+            else:
+                self.assertEqual(
+                    state.pending_permissions,
+                    {"permission_1"},
+                )
+        finally:
+            window.close()
+
+    def test_one_drain_closes_question_root_on_idle_in_both_orders(self) -> None:
+        for order in (("close", "idle"), ("idle", "close")):
+            with self.subTest(order=order):
+                self._assert_waiting_root_closes_on_idle_in_one_drain(
+                    "question", order
+                )
+
+    def test_one_drain_closes_permission_root_on_idle_in_both_orders(self) -> None:
+        for order in (("close", "idle"), ("idle", "close")):
+            with self.subTest(order=order):
+                self._assert_waiting_root_closes_on_idle_in_one_drain(
+                    "permission", order
+                )
+
+    def test_one_drain_keeps_open_question_root_visible_after_idle(self) -> None:
+        registration = widget.TuiRegistration(
+            "tui_open",
+            4242,
+            r"C:\Synthetic\Project",
+            "ses_open",
+            self.server,
+            open_session_ids=("ses_open",),
+        )
+        self.window.tui_roots = [registration]
+        self.window.store.apply_event(
+            self.server,
+            {
+                "type": "session.status",
+                "data": {"sessionID": "ses_open", "status": "busy"},
+            },
+        )
+        self.window.store.apply_event(
+            self.server,
+            {
+                "type": "form.created",
+                "data": {
+                    "id": "form_open",
+                    "sessionID": "ses_open",
+                    "kind": "question",
+                },
+            },
+        )
+        self.window._render()
+        self.window.events.put(
+            (
+                "event",
+                self.server,
+                {
+                    "type": "session.status",
+                    "data": {"sessionID": "ses_open", "status": "idle"},
+                },
+            )
+        )
+
+        with mock.patch.object(self.window.sounds, "play"):
+            self.window._drain_events()
+
+        self.assertIn((self.server, "ses_open"), self.window.cards)
 
     def _captured_snapshot(
         self, *, tui_id: str | None = None, tui_pid: int | None = None

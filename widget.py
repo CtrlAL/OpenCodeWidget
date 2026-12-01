@@ -388,6 +388,7 @@ class SessionStore:
         self._sessions: dict[tuple[str, str], SessionState] = {}
         self._open_root_keys: set[tuple[str, str]] = set()
         self._retained_closed_roots: set[tuple[str, str]] = set()
+        self._idle_root_tombstones: set[tuple[str, str]] = set()
 
     def get(self, server_url: str, session_id: str) -> SessionState:
         return self._sessions[(server_url, session_id)]
@@ -455,6 +456,7 @@ class SessionStore:
             state.active = session_id in active_ids
             state.retrying = False
             if state.active:
+                self._idle_root_tombstones.discard((server_url, session_id))
                 state.error = False
                 busy = _milliseconds_to_seconds((raw.get("time") or {}).get("busy"))
                 state.run_started = busy or state.run_started or now
@@ -533,6 +535,9 @@ class SessionStore:
             status = raw_status.get("type") if isinstance(raw_status, dict) else raw_status
             was_busy = state.active or bool(state.tools)
             if status == "busy":
+                self._idle_root_tombstones.discard(
+                    (server_url, state.session_id)
+                )
                 state.active = True
                 state.retrying = False
                 state.error = False
@@ -546,10 +551,16 @@ class SessionStore:
                 self._retained_closed_roots.discard(
                     (server_url, state.session_id)
                 )
+                self._idle_root_tombstones.add(
+                    (server_url, state.session_id)
+                )
                 if was_busy:
                     state.highlight_until = now + 2.0
                     signals.add("completed")
             elif status == "retry":
+                self._idle_root_tombstones.discard(
+                    (server_url, state.session_id)
+                )
                 state.active = True
                 state.retrying = True
                 state.last_active = now
@@ -567,6 +578,9 @@ class SessionStore:
             if request_id:
                 state.pending_permissions.discard(str(request_id))
         elif event_type == "session.tool.input.started":
+            self._idle_root_tombstones.discard(
+                (server_url, state.session_id)
+            )
             call_id = data.get("id")
             if call_id:
                 state.tools[str(call_id)] = (str(data.get("name") or "tool"), now)
@@ -662,13 +676,27 @@ class SessionStore:
         if has_tuis:
             self.ensure_tui_roots(tui_list)
             current_root_keys = self._current_root_keys(tui_list)
+            reopened_root_keys = current_root_keys - self._open_root_keys
+            self._idle_root_tombstones.difference_update(reopened_root_keys)
             closed_root_keys = self._open_root_keys - current_root_keys
             for key in closed_root_keys:
                 state = self._sessions.get(key)
-                if state is not None and state.status != "idle":
+                if (
+                    state is not None
+                    and state.status != "idle"
+                    and key not in self._idle_root_tombstones
+                ):
                     self._retained_closed_roots.add(key)
+            self._idle_root_tombstones.difference_update(closed_root_keys)
             self._retained_closed_roots.difference_update(current_root_keys)
             self._open_root_keys = current_root_keys
+            self._idle_root_tombstones = {
+                key
+                for key in self._idle_root_tombstones
+                if key in current_root_keys
+                and (state := self._sessions.get(key)) is not None
+                and state.status != "idle"
+            }
             self._retained_closed_roots = {
                 key
                 for key in self._retained_closed_roots
