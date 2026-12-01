@@ -7,8 +7,8 @@ import type { SelectEvent } from "./rpc.ts"
 /**
  * Server half of the Aurora navigation plugin.
  *
- * It keeps only live routing metadata (TUI id, pid, directory, current
- * session id) and brokers a targeted selection event. It never reads or
+ * It keeps only live routing metadata (TUI id, pid, directory, current and
+ * open session ids) and brokers a targeted selection event. It never reads or
  * stores prompts, messages, tool input/output or any other conversation
  * content.
  */

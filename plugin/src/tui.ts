@@ -1,5 +1,6 @@
 import { Plugin } from "@opencode/plugin/tui"
 
+import { snapshotOpenSessionIDs } from "./open-sessions.ts"
 import { AURORA_RPC, selectionMatchesRoute, shouldHandleSelect } from "./rpc.ts"
 import type { SelectEvent } from "./rpc.ts"
 
@@ -73,6 +74,7 @@ export default Plugin.define({
         pid: process.pid,
         directory,
         ...(sessionID === undefined ? {} : { currentSessionID: sessionID }),
+        openSessionIDs: snapshotOpenSessionIDs(context.ui.tabs, sessionID),
       })
     }
 
@@ -109,8 +111,13 @@ export default Plugin.define({
     }
 
     const heartbeat = setInterval(() => {
+      const sessionID = currentSessionID(context)
       rpc
-        .heartbeat({ tuiInstanceID, currentSessionID: currentSessionID(context) ?? "" })
+        .heartbeat({
+          tuiInstanceID,
+          currentSessionID: sessionID ?? "",
+          openSessionIDs: snapshotOpenSessionIDs(context.ui.tabs, sessionID),
+        })
         .catch(async () => {
           try {
             await register()

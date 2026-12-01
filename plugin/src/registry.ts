@@ -2,9 +2,11 @@
  * In-memory registry of live TUI instances.
  *
  * Privacy boundary: entries contain routing metadata only (instance id, pid,
- * directory and the session currently routed). Prompts, messages, tools and
- * any other conversation content must never be stored here.
+ * directory, the session currently routed and open session ids). Prompts,
+ * messages, tools and any other conversation content must never be stored here.
  */
+
+import { normalizeOpenSessionIDs } from "./open-sessions.ts"
 
 export const TTL_MS = 10_000
 
@@ -13,6 +15,7 @@ export interface TuiRegistration {
   readonly pid: number
   readonly directory: string
   readonly currentSessionID?: string
+  readonly openSessionIDs: readonly string[]
 }
 
 export interface Clock {
@@ -24,6 +27,7 @@ interface Entry {
   readonly pid: number
   readonly directory: string
   currentSessionID?: string
+  openSessionIDs: string[]
   lastSeenAt: number
 }
 
@@ -33,10 +37,12 @@ function copy(entry: Entry): TuiRegistration {
     pid: number
     directory: string
     currentSessionID?: string
+    openSessionIDs: string[]
   } = {
     tuiInstanceID: entry.tuiInstanceID,
     pid: entry.pid,
     directory: entry.directory,
+    openSessionIDs: [...entry.openSessionIDs],
   }
   if (entry.currentSessionID !== undefined) registration.currentSessionID = entry.currentSessionID
   return registration
@@ -63,13 +69,20 @@ export class TuiRegistry {
       pid: registration.pid,
       directory: registration.directory,
       currentSessionID: registration.currentSessionID,
+      openSessionIDs: [
+        ...normalizeOpenSessionIDs(registration.openSessionIDs, registration.currentSessionID),
+      ],
       lastSeenAt: this.clock.now(),
     }
     this.entries.set(entry.tuiInstanceID, entry)
     return copy(entry)
   }
 
-  heartbeat(tuiInstanceID: string, currentSessionID?: string): TuiRegistration {
+  heartbeat(
+    tuiInstanceID: string,
+    currentSessionID: string | undefined,
+    openSessionIDs: readonly string[],
+  ): TuiRegistration {
     const entry = this.entries.get(tuiInstanceID)
     if (!entry) throw new Error(`unknown TUI: ${tuiInstanceID}`)
 
@@ -78,6 +91,7 @@ export class TuiRegistry {
       if (currentSessionID === "") delete entry.currentSessionID
       else entry.currentSessionID = currentSessionID
     }
+    entry.openSessionIDs = [...normalizeOpenSessionIDs(openSessionIDs, entry.currentSessionID)]
     return copy(entry)
   }
 

@@ -10,7 +10,7 @@
     "./tui": "./src/tui.ts"
   },
   "scripts": {
-    "test": "node --test test/registry.test.ts test/rpc-contract.test.ts"
+    "test": "node --test test/open-sessions.test.ts test/registry.test.ts test/rpc-contract.test.ts"
   },
   "engines": {
     "node": ">=22.18.0"

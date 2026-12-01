@@ -14,6 +14,7 @@ export const SELECT_EVENT = "select"
 type JsonSchema = Record<string, unknown>
 
 const stringValue: JsonSchema = { type: "string", minLength: 1 }
+const sessionIDList: JsonSchema = { type: "array", items: stringValue }
 const positiveInteger: JsonSchema = { type: "integer", minimum: 1 }
 const booleanValue: JsonSchema = { type: "boolean" }
 
@@ -33,8 +34,9 @@ const registrationSchema = objectSchema(
     pid: positiveInteger,
     directory: stringValue,
     currentSessionID: stringValue,
+    openSessionIDs: sessionIDList,
   },
-  ["tuiInstanceID", "pid", "directory"],
+  ["tuiInstanceID", "pid", "directory", "openSessionIDs"],
 )
 
 const registerOutputSchema = objectSchema(
@@ -50,8 +52,9 @@ const heartbeatInputSchema = objectSchema(
     tuiInstanceID: stringValue,
     // An empty string clears the current session when the TUI is on home.
     currentSessionID: { type: "string" },
+    openSessionIDs: sessionIDList,
   },
-  ["tuiInstanceID"],
+  ["tuiInstanceID", "openSessionIDs"],
 )
 
 const emptyInputSchema = objectSchema({})
@@ -188,11 +191,13 @@ export interface RegisterTuiInput {
   readonly pid: number
   readonly directory: string
   readonly currentSessionID?: string
+  readonly openSessionIDs: readonly string[]
 }
 
 export interface HeartbeatInput {
   readonly tuiInstanceID: string
   readonly currentSessionID?: string
+  readonly openSessionIDs: readonly string[]
 }
 
 export interface SelectSessionInput {
@@ -311,7 +316,11 @@ export function createNavigationService(options: NavigationServiceOptions): Navi
     heartbeat(input) {
       let registered: TuiRegistration
       try {
-        registered = registry.heartbeat(input.tuiInstanceID, input.currentSessionID)
+        registered = registry.heartbeat(
+          input.tuiInstanceID,
+          input.currentSessionID,
+          input.openSessionIDs,
+        )
       } catch {
         throw new NavigationError("unknown_tui", `TUI ${input.tuiInstanceID} is not registered or has expired`)
       }

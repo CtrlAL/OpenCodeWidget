@@ -68,6 +68,7 @@ const tui = {
   pid: 4242,
   directory: "C:\\work\\aurora",
   currentSessionID: "ses_root",
+  openSessionIDs: ["ses_root"],
 }
 
 test("contract exposes exactly the routing methods and a targeted select event", () => {
@@ -93,9 +94,34 @@ test("contract exposes exactly the routing methods and a targeted select event",
   assert.deepEqual(Object.keys(register.properties).sort(), [
     "currentSessionID",
     "directory",
+    "openSessionIDs",
     "pid",
     "tuiInstanceID",
   ])
+  assert.deepEqual((register as { required: string[] }).required, [
+    "tuiInstanceID",
+    "pid",
+    "directory",
+    "openSessionIDs",
+  ])
+
+  const openSessionIDs = register.properties.openSessionIDs as Record<string, unknown>
+  assert.deepEqual(openSessionIDs, {
+    type: "array",
+    items: { type: "string", minLength: 1 },
+  })
+
+  const heartbeat = AURORA_RPC.methods.heartbeat.input as {
+    properties: Record<string, unknown>
+    required: string[]
+  }
+  assert.deepEqual(Object.keys(heartbeat.properties).sort(), [
+    "currentSessionID",
+    "openSessionIDs",
+    "tuiInstanceID",
+  ])
+  assert.deepEqual(heartbeat.required, ["tuiInstanceID", "openSessionIDs"])
+  assert.deepEqual(heartbeat.properties.openSessionIDs, openSessionIDs)
 })
 
 test("every object schema forbids unknown properties and carries no content fields", () => {
@@ -331,6 +357,19 @@ test("registration reports the ten-second expiry and lists live TUIs", () => {
   assert.deepEqual(registered, { tuiInstanceID: "tui_alpha", expiresAt: 11_000 })
   assert.deepEqual(service.listTuis(), { tuis: [tui] })
   assert.equal(registry.get("tui_alpha")?.currentSessionID, "ses_root")
+})
+
+test("heartbeat replaces the listed open-session snapshot", () => {
+  const { service } = harness()
+  service.registerTui({ ...tui, openSessionIDs: ["ses_root", "ses_closed"] })
+
+  service.heartbeat({
+    tuiInstanceID: "tui_alpha",
+    currentSessionID: "ses_root",
+    openSessionIDs: ["ses_root"],
+  })
+
+  assert.deepEqual(service.listTuis().tuis[0].openSessionIDs, ["ses_root"])
 })
 
 test("selectSession fails fast when the select event cannot be delivered", async () => {
