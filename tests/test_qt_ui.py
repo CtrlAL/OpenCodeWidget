@@ -553,15 +553,29 @@ class CardClickStabilityTests(QtTestCase):
 
     def test_header_double_click_cancels_stale_drag_origin(self) -> None:
         window = widget.AuroraWindow(autostart=False)
+        self.addCleanup(window.close)
 
-        with mock.patch.object(window, "move") as move:
-            window.eventFilter(window.header, self.mouse_press(100, 100))
-            window.eventFilter(window.header, self.mouse_release())
-            window.eventFilter(window.header, self.mouse_double_click(102, 102))
-            window.eventFilter(window.header, self.mouse_move(105, 103))
+        with (
+            mock.patch.object(window, "move") as move,
+            mock.patch.object(window, "focus_session") as focus,
+        ):
+            for name, target in (
+                ("header", window.header),
+                ("logo", window.logo_icon),
+                ("title", window.title_label),
+            ):
+                with self.subTest(target=name):
+                    move.reset_mock()
+                    window.eventFilter(target, self.mouse_press(100, 100))
+                    window.eventFilter(target, self.mouse_move(103, 102))
+                    window.eventFilter(
+                        target, self.mouse_double_click(102, 102)
+                    )
+                    window.eventFilter(target, self.mouse_move(105, 103))
 
-        move.assert_not_called()
-        window.close()
+                    self.assertFalse(window.drag.active)
+                    move.assert_not_called()
+            focus.assert_not_called()
 
     def test_header_drag_release_over_card_cancels_drag(self) -> None:
         window = widget.AuroraWindow(autostart=False)
