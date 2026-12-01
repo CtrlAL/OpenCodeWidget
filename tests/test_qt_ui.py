@@ -451,6 +451,39 @@ class SessionCardTests(QtTestCase):
         )
         window.close()
 
+    def test_open_child_tab_does_not_promote_closed_parent_to_card(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        server = "http://127.0.0.1:28894"
+        window.store.bootstrap(
+            server,
+            [
+                {"id": "ses_parent", "title": "Parent"},
+                {
+                    "id": "ses_child",
+                    "parentID": "ses_parent",
+                    "title": "Child",
+                },
+            ],
+            set(),
+            {},
+            {},
+        )
+        window.tui_roots = [
+            widget.TuiRegistration(
+                "tui_a",
+                10,
+                "C:/p",
+                "ses_child",
+                server,
+                open_session_ids=("ses_child",),
+            )
+        ]
+
+        window._render()
+
+        self.assertEqual(set(window.cards), {(server, "ses_child")})
+        window.close()
+
     def test_shared_tab_has_one_card_and_two_owner_count(self) -> None:
         window = widget.AuroraWindow(autostart=False)
         server = "http://127.0.0.1:28894"
@@ -1217,7 +1250,13 @@ class AuroraWindowTests(QtTestCase):
         ]
         window = widget.AuroraWindow(autostart=False)
         for server in (server_a, server_b):
-            window.store.bootstrap(server, [dict(item) for item in sessions], set(), {}, {})
+            window.store.bootstrap(
+                server,
+                [dict(item) for item in sessions],
+                {"child"} if server == server_b else set(),
+                {},
+                {},
+            )
         window.tui_roots = [
             widget.TuiRegistration("tui_b", 20, "C:/p", "child", server_b)
         ]
@@ -1279,9 +1318,7 @@ class AuroraWindowTests(QtTestCase):
             widget.TuiRegistration("tui_2", 11, "C:/p", "child_idle")
         )
         rows = window.dropdown_rows(window.store.get(server, "root"))
-        self.assertEqual(
-            [row.session_id for row in rows], ["child_busy", "child_idle"]
-        )
+        self.assertEqual([row.session_id for row in rows], ["child_busy"])
         window.close()
 
     def test_active_descendants_stops_on_parent_cycle(self) -> None:
@@ -1464,7 +1501,7 @@ class AuroraWindowTests(QtTestCase):
         )
         window.close()
 
-    def test_current_tui_child_is_not_duplicated_in_parent_dropdown(self) -> None:
+    def test_open_child_is_not_duplicated_with_closed_parent_card(self) -> None:
         window = widget.AuroraWindow(autostart=False)
         server = "http://127.0.0.1:1"
         window.store.bootstrap(
@@ -1482,8 +1519,7 @@ class AuroraWindowTests(QtTestCase):
 
         window.sync_rows(window.store.visible_rows(window.tui_roots))
 
-        self.assertIn((server, "child"), window.cards)
-        self.assertEqual(window.cards[(server, "root")].child_widgets, [])
+        self.assertEqual(set(window.cards), {(server, "child")})
         window.close()
 
     def test_sync_rows_reuses_cards_by_session_key(self) -> None:
@@ -1491,11 +1527,29 @@ class AuroraWindowTests(QtTestCase):
         first = self.make_row("ses_a")
         second = self.make_row("ses_b")
         third = self.make_row("ses_c")
+        server = "http://127.0.0.1:28894"
+        window.tui_roots = [
+            widget.TuiRegistration(
+                "tui_a",
+                10,
+                "C:/p",
+                "ses_a",
+                server,
+                open_session_ids=("ses_a", "ses_b"),
+            )
+        ]
         window.sync_rows([first, second])
         key_a = ("http://127.0.0.1:28894", "ses_a")
         key_b = ("http://127.0.0.1:28894", "ses_b")
         key_c = ("http://127.0.0.1:28894", "ses_c")
         card_b = window.cards[key_b]
+        window.tui_roots = [
+            dataclasses.replace(
+                window.tui_roots[0],
+                current_session_id="ses_b",
+                open_session_ids=("ses_b", "ses_c"),
+            )
+        ]
 
         reconciliation = window.sync_rows([second, third])
 
@@ -1511,6 +1565,16 @@ class AuroraWindowTests(QtTestCase):
         window = widget.AuroraWindow(autostart=False)
         first = self.make_row("ses_a")
         second = self.make_row("ses_b")
+        window.tui_roots = [
+            widget.TuiRegistration(
+                "tui_a",
+                10,
+                "C:/p",
+                "ses_a",
+                "http://127.0.0.1:28894",
+                open_session_ids=("ses_a", "ses_b"),
+            )
+        ]
         window.sync_rows([first, second])
         key_a = ("http://127.0.0.1:28894", "ses_a")
         key_b = ("http://127.0.0.1:28894", "ses_b")

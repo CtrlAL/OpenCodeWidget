@@ -462,7 +462,7 @@ class SessionStoreTests(unittest.TestCase):
         )
         self.assertEqual(self.store.visible_rows([]), [])
 
-    def test_closed_question_root_waits_for_question_to_clear_after_idle(self):
+    def test_closed_question_root_is_removed_on_first_idle_event(self):
         opened = widget.TuiRegistration(
             "tui_1",
             10,
@@ -499,18 +499,112 @@ class SessionStoreTests(unittest.TestCase):
             },
         )
 
+        self.assertEqual(self.store.visible_rows([]), [])
         self.assertEqual(
-            [row.session_id for row in self.store.visible_rows([])],
-            ["ses_waiting"],
+            self.store.get(self.server, "ses_waiting").pending_questions,
+            {"form_1"},
+        )
+
+    def test_closed_permission_root_is_removed_on_first_idle_event(self):
+        opened = widget.TuiRegistration(
+            "tui_1",
+            10,
+            "C:/p",
+            "ses_permission",
+            self.server,
+            open_session_ids=("ses_permission",),
         )
         self.store.apply_event(
             self.server,
             {
-                "type": "form.replied",
-                "data": {"id": "form_1", "sessionID": "ses_waiting"},
+                "type": "permission.asked",
+                "data": {
+                    "id": "permission_1",
+                    "sessionID": "ses_permission",
+                },
             },
         )
+        self.store.visible_rows([opened])
+        self.store.visible_rows([])
+
+        self.store.apply_event(
+            self.server,
+            {
+                "type": "session.status",
+                "data": {"sessionID": "ses_permission", "status": "idle"},
+            },
+        )
+
         self.assertEqual(self.store.visible_rows([]), [])
+        self.assertEqual(
+            self.store.get(self.server, "ses_permission").pending_permissions,
+            {"permission_1"},
+        )
+
+    def test_active_descendants_whitelist_excludes_idle_and_error_even_if_open(self):
+        child_ids = {
+            "busy": "child_busy",
+            "question": "child_question",
+            "permission": "child_permission",
+            "retry": "child_retry",
+            "error": "child_error",
+            "idle": "child_idle",
+        }
+        self.store.bootstrap(
+            self.server,
+            [
+                {"id": "root", "title": "Root"},
+                *[
+                    {"id": session_id, "parentID": "root", "title": label}
+                    for label, session_id in child_ids.items()
+                ],
+            ],
+            set(),
+            {},
+            {},
+        )
+        events = [
+            ("child_busy", "session.status", {"status": "busy"}),
+            (
+                "child_question",
+                "form.created",
+                {"id": "form_1", "kind": "question"},
+            ),
+            (
+                "child_permission",
+                "permission.asked",
+                {"id": "permission_1"},
+            ),
+            ("child_retry", "session.status", {"status": "retry"}),
+            ("child_error", "session.error", {}),
+        ]
+        for session_id, event_type, data in events:
+            self.store.apply_event(
+                self.server,
+                {
+                    "type": event_type,
+                    "data": {"sessionID": session_id, **data},
+                },
+            )
+
+        rows = self.store.active_descendants(
+            self.store.get(self.server, "root"),
+            current_ids={"child_idle", "child_error"},
+        )
+
+        self.assertEqual(
+            {row.state.status for row in rows},
+            {"busy", "question", "permission", "retry"},
+        )
+        self.assertEqual(
+            {row.session_id for row in rows},
+            {
+                "child_busy",
+                "child_question",
+                "child_permission",
+                "child_retry",
+            },
+        )
 
     def test_open_id_without_metadata_gets_privacy_safe_placeholder(self):
         registration = widget.TuiRegistration(
@@ -697,8 +791,9 @@ class SessionStoreTests(unittest.TestCase):
         self.assertEqual(state.pending_questions, set())
 
     def test_safe_snapshot_reports_question_and_tui_count_without_routing_details(self):
+        session = {**self.session, "parentID": "ses_parent"}
         self.store.bootstrap(
-            self.server, [self.session], {"ses_root"}, {}, {}
+            self.server, [session], {"ses_root"}, {}, {}
         )
         self.store.apply_event(
             self.server,
@@ -720,6 +815,8 @@ class SessionStoreTests(unittest.TestCase):
         self.assertEqual(rows[0]["tui_count"], 2)
         text = json.dumps(rows)
         for secret in (
+            "ses_root",
+            "ses_parent",
             "tui_secret_a",
             "tui_secret_b",
             "4141",
@@ -728,6 +825,8 @@ class SessionStoreTests(unittest.TestCase):
             "form_secret",
         ):
             self.assertNotIn(secret, text)
+        self.assertNotIn("session", rows[0])
+        self.assertNotIn("parent", rows[0])
 
     def test_safe_snapshot_counts_tuis_only_for_their_server(self) -> None:
         other_server = "http://127.0.0.1:28895"
@@ -758,10 +857,8 @@ class SessionStoreTests(unittest.TestCase):
         rows = self.store.safe_snapshot(registrations)
 
         self.assertEqual(len(rows), 2)
-        self.assertEqual(
-            {row["server"]: row["tui_count"] for row in rows},
-            {28894: 1, 28895: 1},
-        )
+        self.assertEqual([row["tui_count"] for row in rows], [1, 1])
+        self.assertTrue(all("server" not in row for row in rows))
 
     def test_idle_while_question_pending_still_emits_completed(self):
         busy = {
@@ -1254,6 +1351,21 @@ class NavigationTests(unittest.TestCase):
         self.assertEqual(registration.open_session_ids, ("ses_one", "ses_two"))
         with self.assertRaises((AttributeError, TypeError)):
             registration.open_session_ids += ("ses_three",)
+
+    def test_direct_registration_copies_normalizes_and_deduplicates_open_tabs(self):
+        source = ["ses_one", "", 42, "ses_one", "ses_two"]
+
+        registration = widget.TuiRegistration(
+            "tui_a",
+            10,
+            r"C:\Synthetic\Project",
+            "ses_one",
+            open_session_ids=source,
+        )
+        source.append("ses_after")
+
+        self.assertIsInstance(registration.open_session_ids, tuple)
+        self.assertEqual(registration.open_session_ids, ("ses_one", "ses_two"))
 
     def test_choose_tui_registration_prefers_owner_currently_on_target(self):
         registrations = [

@@ -543,6 +543,9 @@ class SessionStore:
                 state.retrying = False
                 state.tools.clear()
                 state.last_active = now
+                self._retained_closed_roots.discard(
+                    (server_url, state.session_id)
+                )
                 if was_busy:
                     state.highlight_until = now + 2.0
                     signals.add("completed")
@@ -627,8 +630,8 @@ class SessionStore:
     def active_descendants(
         self, root: SessionState, current_ids: Iterable[str] = ()
     ) -> list[DisplayRow]:
-        """Non-idle descendants of ``root``, plus descendants open in a TUI."""
-        current = set(current_ids)
+        """Return only descendants with an actionable working/waiting status."""
+        del current_ids  # Retained for compatibility with existing callers.
         result: list[DisplayRow] = []
         for (server_url, _), state in self._sessions.items():
             if server_url != root.server_url or state.session_id == root.session_id:
@@ -636,10 +639,7 @@ class SessionStore:
             depth = self._descendant_depth(state, root.session_id)
             if not depth:
                 continue
-            if (
-                state.status in {"idle", "completed"}
-                and state.session_id not in current
-            ):
+            if state.status not in {"busy", "question", "permission", "retry"}:
                 continue
             result.append(DisplayRow(state, depth))
         result.sort(key=lambda row: (row.depth, row.session_id))
@@ -737,12 +737,7 @@ class SessionStore:
             state = row.state
             result.append(
                 {
-                    "server": urllib.parse.urlsplit(state.server_url).port,
-                    "session": state.session_id if state.metadata_loaded else "",
-                    "project": Path(state.directory).name if state.directory else "",
                     "status": state.status,
-                    "tool": state.tool_name,
-                    "parent": state.parent_id,
                     "question": bool(state.pending_questions),
                     "tui_count": sum(
                         1
@@ -787,11 +782,21 @@ class TuiRegistration:
             )
             object.__setattr__(self, "open_session_ids", fallback)
             object.__setattr__(self, "_open_ids_legacy", True)
-        elif self._open_ids_legacy:
+            return
+
+        normalized = tuple(
+            dict.fromkeys(
+                session_id
+                for session_id in self.open_session_ids
+                if isinstance(session_id, str) and session_id
+            )
+        )
+        object.__setattr__(self, "open_session_ids", normalized)
+        if self._open_ids_legacy:
             if (
                 self.current_session_id
-                and self.current_session_id in self.open_session_ids
-                and self.open_session_ids != (self.current_session_id,)
+                and self.current_session_id in normalized
+                and normalized != (self.current_session_id,)
             ):
                 object.__setattr__(self, "_open_ids_legacy", False)
             else:
@@ -2654,8 +2659,7 @@ class AuroraWindow(QWidget):
         card_rows = [
             row
             for row in rows
-            if row.depth == 0
-            or (row.state.server_url, row.session_id) in current_keys
+            if (row.state.server_url, row.session_id) in current_keys
         ]
         card_keys = {
             (row.state.server_url, row.session_id) for row in card_rows
