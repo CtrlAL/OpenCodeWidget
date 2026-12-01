@@ -412,9 +412,9 @@ class DocumentationTests(unittest.TestCase):
                 r"completed\.wav[^.\n]{0,120}(?:заверш|completed|work)"
             ),
             "sound is suppressed by mute": r"звук подавляется[^.\n]{0,120}mute",
-            "sound is suppressed by focus": (
-                r"звук подавляется[^.\n]{0,120}"
-                r"(?:фокус|активн(?:ое|ый) окно|active window)"
+            "sound is not suppressed by focus": (
+                r"(?:фокус|активн(?:ое|ый) окно|active window)[^.\n]{0,120}"
+                r"(?:не подавляет|не блокирует|does not suppress)"
             ),
             "question outranks busy": r"приоритет[^.\n]{0,80}`busy`",
             "finished idle records are hidden": (

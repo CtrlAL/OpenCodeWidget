@@ -3092,24 +3092,53 @@ class SoundWiringTests(unittest.TestCase):
 
         app.sounds.play.assert_not_called()
 
-    def test_muted_and_active_window_suppress_real_play_sound(self) -> None:
-        muted_app = self.make_app()
-        muted_app.tui_roots = self._root()
-        muted_app.muted = True
-        with mock.patch.object(muted_app, "_render"):
-            muted_app.events.put(self._question_event())
-            muted_app._drain_events()
+    def test_mute_suppresses_question_sound(self) -> None:
+        app = self.make_app()
+        app.tui_roots = self._root()
+        app.muted = True
+        with mock.patch.object(app, "_render"):
+            app.events.put(self._question_event())
+            app._drain_events()
 
+        self.winsound.PlaySound.assert_not_called()
+
+    def test_active_window_plays_question_and_completion_sounds(self) -> None:
         with mock.patch.object(
             widget.AuroraWindow, "isActiveWindow", return_value=True
         ):
-            focused_app = self.make_app()
-        focused_app.tui_roots = self._root()
-        with mock.patch.object(focused_app, "_render"):
-            focused_app.events.put(self._question_event())
-            focused_app._drain_events()
+            app = self.make_app()
+        app.tui_roots = self._root()
+        with mock.patch.object(app, "_render"):
+            app.events.put(self._question_event())
+            app.events.put(
+                (
+                    "event",
+                    self.server,
+                    {
+                        "type": "session.status",
+                        "data": {"sessionID": "ses_1", "status": "busy"},
+                    },
+                )
+            )
+            app.events.put(
+                (
+                    "event",
+                    self.server,
+                    {
+                        "type": "session.status",
+                        "data": {"sessionID": "ses_1", "status": "idle"},
+                    },
+                )
+            )
+            app._drain_events()
 
-        self.winsound.PlaySound.assert_not_called()
+        self.assertEqual(
+            self.winsound.PlaySound.call_args_list,
+            [
+                mock.call(self._wav_path("question"), self._play_flags()),
+                mock.call(self._wav_path("completed"), self._play_flags()),
+            ],
+        )
 
     def test_legacy_message_beep_is_not_used(self) -> None:
         app = self.make_app()
@@ -3131,7 +3160,6 @@ class SoundPlayerTests(unittest.TestCase):
         player = widget.SoundPlayer(
             paths={"question": question, "completed": completed},
             muted=lambda: False,
-            focused=lambda: False,
             winsound_module=winsound,
         )
 
@@ -3150,30 +3178,21 @@ class SoundPlayerTests(unittest.TestCase):
             ],
         )
 
-    def test_mute_and_focus_suppress_sound(self):
+    def test_mute_suppresses_sound(self):
         winsound = mock.Mock()
         muted_player = widget.SoundPlayer(
             paths={"question": _sound_path("question")},
             muted=lambda: True,
-            focused=lambda: False,
-            winsound_module=winsound,
-        )
-        focused_player = widget.SoundPlayer(
-            paths={"question": _sound_path("question")},
-            muted=lambda: False,
-            focused=lambda: True,
             winsound_module=winsound,
         )
 
         self.assertFalse(muted_player.play("question", "ses_1", now=1.0))
-        self.assertFalse(focused_player.play("question", "ses_1", now=1.0))
         winsound.PlaySound.assert_not_called()
 
     def test_missing_winsound_does_not_crash(self):
         player = widget.SoundPlayer(
             paths={"question": "q.wav"},
             muted=lambda: False,
-            focused=lambda: False,
             winsound_module=None,
         )
 
@@ -3186,7 +3205,6 @@ class SoundPlayerTests(unittest.TestCase):
         player = widget.SoundPlayer(
             paths={"question": question},
             muted=lambda: False,
-            focused=lambda: False,
             winsound_module=winsound,
         )
 
@@ -3206,7 +3224,6 @@ class SoundPlayerTests(unittest.TestCase):
         player = widget.SoundPlayer(
             paths={"question": _sound_path("missing")},
             muted=lambda: False,
-            focused=lambda: False,
             winsound_module=winsound,
         )
 
@@ -3222,7 +3239,6 @@ class SoundPlayerTests(unittest.TestCase):
             player = widget.SoundPlayer(
                 paths={"question": question},
                 muted=lambda: False,
-                focused=lambda: False,
             )
 
             self.assertTrue(player.play("question", "ses_1", now=1.0))

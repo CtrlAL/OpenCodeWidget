@@ -1686,13 +1686,11 @@ class SoundPlayer:
         self,
         paths: dict[str, str],
         muted: Callable[[], bool],
-        focused: Callable[[], bool],
         winsound_module: Any = _UNSET,
         cooldown: float = 0.75,
     ) -> None:
         self.paths = paths
         self.muted = muted
-        self.focused = focused
         self.winsound = winsound if winsound_module is _UNSET else winsound_module
         self.cooldown = cooldown
         self.last_played: dict[tuple[str, str], float] = {}
@@ -1703,7 +1701,7 @@ class SoundPlayer:
         path = self.paths[kind]
         if not Path(path).is_file():
             return False
-        if self.muted() or self.focused():
+        if self.muted():
             return False
         current = time.time() if now is None else now
         key = (session_id, kind)
@@ -2024,7 +2022,6 @@ class AuroraWindow(QWidget):
                 "completed": str(sound_dir / "completed.wav"),
             },
             lambda: self.muted,
-            self.isActiveWindow,
         )
         self.drag = DragTracker()
         self.hover_key: tuple[str, str] | None = None
