@@ -2220,6 +2220,116 @@ class NavigationThreadingTests(unittest.TestCase):
             )
         )
 
+    def test_retired_service_purges_only_its_store_state_and_cards(self) -> None:
+        stale = self.server
+        live = self.other_server
+        stale_root = widget.TuiRegistration(
+            "tui_stale",
+            10,
+            r"F:\Projects\Stale",
+            "ses_open",
+            stale,
+            open_session_ids=("ses_open", "ses_retained", "ses_tombstone"),
+        )
+        live_root = widget.TuiRegistration(
+            "tui_live",
+            20,
+            r"F:\Projects\Live",
+            "ses_live",
+            live,
+            open_session_ids=("ses_live",),
+        )
+        for server_url, session_id in (
+            (stale, "ses_open"),
+            (stale, "ses_retained"),
+            (stale, "ses_tombstone"),
+            (live, "ses_live"),
+        ):
+            self.window.store.apply_event(
+                server_url,
+                {
+                    "type": "session.status",
+                    "data": {"sessionID": session_id, "status": "busy"},
+                },
+            )
+        for server_url, session_id, form_id in (
+            (stale, "ses_open", "form_open"),
+            (stale, "ses_tombstone", "form_tombstone"),
+            (live, "ses_live", "form_live"),
+        ):
+            self.window.store.apply_event(
+                server_url,
+                {
+                    "type": "form.created",
+                    "data": {
+                        "id": form_id,
+                        "sessionID": session_id,
+                        "kind": "question",
+                    },
+                },
+            )
+        self.window.store.visible_rows([stale_root, live_root])
+        stale_current = dataclasses.replace(
+            stale_root,
+            open_session_ids=("ses_open", "ses_tombstone"),
+        )
+        self.window.tui_roots = [stale_current, live_root]
+        self.window.store.visible_rows(self.window.tui_roots)
+        self.window.store.apply_event(
+            stale,
+            {
+                "type": "session.status",
+                "data": {"sessionID": "ses_tombstone", "status": "idle"},
+            },
+        )
+        self.window._render()
+        self.assertTrue(any(key[0] == stale for key in self.window.cards))
+        self.assertIn((live, "ses_live"), self.window.cards)
+        self.assertIn(
+            (stale, "ses_retained"),
+            self.window.store._retained_closed_roots,
+        )
+        self.assertIn(
+            (stale, "ses_tombstone"),
+            self.window.store._idle_root_tombstones,
+        )
+        live_state = self.window.store.get(live, "ses_live")
+        store_collection_names = (
+            "_sessions",
+            "_open_root_keys",
+            "_retained_closed_roots",
+            "_idle_root_tombstones",
+        )
+        live_keys_before = [
+            {
+                key
+                for key in getattr(self.window.store, collection_name)
+                if key[0] == live
+            }
+            for collection_name in store_collection_names
+        ]
+        self.window.active_service_urls = {stale, live}
+        self.window.events.put(
+            ("services", "", [widget.ServiceEndpoint(live, "secret")])
+        )
+
+        with mock.patch.object(self.window, "_start_worker"):
+            self.window._drain_events()
+
+        self.assertFalse(any(key[0] == stale for key in self.window.cards))
+        self.assertIn((live, "ses_live"), self.window.cards)
+        self.assertIs(self.window.store.get(live, "ses_live"), live_state)
+        self.assertEqual(live_state.pending_questions, {"form_live"})
+        for collection_name, expected_live_keys in zip(
+            store_collection_names, live_keys_before
+        ):
+            collection = getattr(self.window.store, collection_name)
+            self.assertFalse(any(key[0] == stale for key in collection))
+            self.assertEqual(
+                {key for key in collection if key[0] == live},
+                expected_live_keys,
+            )
+
     def test_late_events_from_retired_server_are_ignored(self) -> None:
         stale = self.server
         live = self.other_server
@@ -2349,6 +2459,13 @@ class NavigationThreadingTests(unittest.TestCase):
         self._install_workers(live)
         old_generation = self.window.worker_generations[stale]
         self.window.active_service_urls = {stale, live}
+        self.window.store.apply_event(
+            stale,
+            {
+                "type": "session.status",
+                "data": {"sessionID": "ses_old_state", "status": "busy"},
+            },
+        )
 
         self.window.events.put(
             ("services", "", [widget.ServiceEndpoint(live, "secret")])
@@ -2357,6 +2474,9 @@ class NavigationThreadingTests(unittest.TestCase):
             self.window._drain_events()
         self.assertNotIn(stale, self.window.worker_generations)
         self.assertEqual(self.window.active_service_urls, {live})
+        self.assertFalse(
+            any(key[0] == stale for key in self.window.store._sessions)
+        )
 
         with (
             mock.patch.object(widget, "OpenCodeClient"),
@@ -2405,6 +2525,9 @@ class NavigationThreadingTests(unittest.TestCase):
         self.assertEqual(self.window.tui_roots, [])
         self.assertEqual(self.window.connection_sticky, {})
         self.assertEqual(self.window.store._sessions, baseline_sessions)
+        self.assertFalse(
+            any(key[0] == stale for key in self.window.store._sessions)
+        )
 
         def queue_current(kind: str, payload: object) -> None:
             self.window.events.put((kind, stale, payload, current_generation))

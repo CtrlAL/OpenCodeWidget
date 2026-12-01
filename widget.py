@@ -429,6 +429,24 @@ class SessionStore:
     def visible_root_keys(self) -> set[tuple[str, str]]:
         return self._open_root_keys | self._retained_closed_roots
 
+    def purge_server(self, server_url: str) -> None:
+        """Forget all session lifecycle state owned by one retired endpoint."""
+
+        self._sessions = {
+            key: state
+            for key, state in self._sessions.items()
+            if key[0] != server_url
+        }
+        self._open_root_keys = {
+            key for key in self._open_root_keys if key[0] != server_url
+        }
+        self._retained_closed_roots = {
+            key for key in self._retained_closed_roots if key[0] != server_url
+        }
+        self._idle_root_tombstones = {
+            key for key in self._idle_root_tombstones if key[0] != server_url
+        }
+
     def bootstrap(
         self,
         server_url: str,
@@ -2416,6 +2434,7 @@ class AuroraWindow(QWidget):
         self.clients.pop(server_url, None)
         self.worker_generations.pop(server_url, None)
         self.connection_sticky.pop(server_url, None)
+        self.store.purge_server(server_url)
         self._clear_route_ack_overrides(server_url)
         self._last_poll_started_at = {
             key: value
