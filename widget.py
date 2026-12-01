@@ -2180,6 +2180,8 @@ class AuroraWindow(QWidget):
         self.transient_message = ""
         self._transient_token = ""
         self.muted = False
+        self._pending_notification_intents: list[tuple[str, str]] = []
+        self._notification_flush_scheduled = False
         sound_dir = Path(__file__).resolve().parent / "assets" / "sounds"
         self.sounds = SoundPlayer(
             {
@@ -2483,6 +2485,7 @@ class AuroraWindow(QWidget):
         self.connection_message = sticky
 
     def _drain_events(self) -> None:
+        notification_intents: list[tuple[str, str]] = []
         try:
             while True:
                 message = self.events.get_nowait()
@@ -2584,7 +2587,9 @@ class AuroraWindow(QWidget):
                                 for signal in signals:
                                     sound_kind = SOUND_FOR_SIGNAL.get(signal)
                                     if sound_kind:
-                                        self.sounds.play(sound_kind, session_key)
+                                        notification_intents.append(
+                                            (sound_kind, session_key)
+                                        )
                 elif kind == "navigation":
                     snapshot, tui_pid, hwnd, message = payload
                     self._apply_navigation(snapshot, tui_pid, hwnd, message)
@@ -2594,6 +2599,30 @@ class AuroraWindow(QWidget):
         except queue.Empty:
             pass
         self._render()
+        self._schedule_notification_flush(notification_intents)
+
+    def _schedule_notification_flush(
+        self, intents: Iterable[tuple[str, str]]
+    ) -> None:
+        self._pending_notification_intents.extend(intents)
+        if (
+            not self._pending_notification_intents
+            or self._notification_flush_scheduled
+            or self.stop_event.is_set()
+        ):
+            return
+        self._notification_flush_scheduled = True
+        QTimer.singleShot(0, self._flush_notification_intents)
+
+    def _flush_notification_intents(self) -> None:
+        self._notification_flush_scheduled = False
+        if self.stop_event.is_set():
+            self._pending_notification_intents.clear()
+            return
+        intents = self._pending_notification_intents
+        self._pending_notification_intents = []
+        for kind, session_id in intents:
+            self.sounds.play(kind, session_id)
 
     @staticmethod
     def _normalize_tui_observation(payload: Any) -> TuiPollObservation:
@@ -3151,6 +3180,8 @@ class AuroraWindow(QWidget):
 
     def close(self) -> None:  # type: ignore[override]
         self.stop_event.set()
+        self._pending_notification_intents.clear()
+        self._notification_flush_scheduled = False
         for stop_event in self.worker_stop_events.values():
             stop_event.set()
         for timer in (self.drain_timer, self.tick_timer, self.discovery_timer):

@@ -3744,25 +3744,65 @@ class SoundWiringTests(unittest.TestCase):
     def _play_flags(self) -> int:
         return self.winsound.SND_FILENAME | self.winsound.SND_ASYNC
 
-    def test_question_event_plays_once_for_visible_session(self) -> None:
+    def test_question_event_renders_question_icon_before_deferred_sound(self) -> None:
         app = self.make_app()
         app.tui_roots = self._root()
         event = self._question_event()
+        timeline: list[str] = []
+        observed: list[tuple[str, str, str]] = []
+        original_render = app._render
+        original_single_shot = widget.QTimer.singleShot
 
-        with mock.patch.object(app.sounds, "play", wraps=app.sounds.play) as play:
-            with mock.patch.object(app, "_render"):
-                app.events.put(event)
-                app.events.put(event)
-                app._drain_events()
+        def render() -> None:
+            timeline.append("render")
+            original_render()
 
-        play.assert_called_once_with("question", "ses_1")
-        self.winsound.PlaySound.assert_called_once_with(
-            self._wav_path("question"), self._play_flags()
-        )
+        def schedule(milliseconds: int, callback: Any) -> None:
+            timeline.append("schedule")
+            original_single_shot(milliseconds, callback)
 
-    def test_busy_to_idle_plays_completed_for_visible_session(self) -> None:
+        def play(kind: str, session_id: str) -> bool:
+            state = app.store.get(self.server, session_id)
+            card = app.cards.get((self.server, session_id))
+            observed.append(
+                (kind, state.status, card.indicator.status if card else "missing")
+            )
+            timeline.append("play")
+            return True
+
+        with (
+            mock.patch.object(app, "_render", side_effect=render) as render_mock,
+            mock.patch.object(widget.QTimer, "singleShot", side_effect=schedule),
+            mock.patch.object(app.sounds, "play", side_effect=play) as play_mock,
+        ):
+            app.events.put(event)
+            app.events.put(event)
+            app._drain_events()
+
+            self.assertEqual(timeline, ["render", "schedule"])
+            render_mock.assert_called_once_with()
+            play_mock.assert_not_called()
+            self.assertEqual(
+                app._pending_notification_intents, [("question", "ses_1")]
+            )
+            self.assertEqual(app.store.get(self.server, "ses_1").status, "question")
+            self.assertEqual(
+                app.cards[(self.server, "ses_1")].indicator.status, "question"
+            )
+
+            self.app.processEvents()
+
+        self.assertEqual(timeline, ["render", "schedule", "play"])
+        self.assertEqual(observed, [("question", "question", "question")])
+        play_mock.assert_called_once_with("question", "ses_1")
+
+    def test_completed_event_renders_idle_icon_before_deferred_sound(self) -> None:
         app = self.make_app()
         app.tui_roots = self._root()
+        timeline: list[str] = []
+        observed: list[tuple[str, str, str]] = []
+        original_render = app._render
+        original_single_shot = widget.QTimer.singleShot
 
         app.events.put(
             (
@@ -3784,14 +3824,124 @@ class SoundWiringTests(unittest.TestCase):
                 },
             )
         )
-        with mock.patch.object(app.sounds, "play", wraps=app.sounds.play) as play:
-            with mock.patch.object(app, "_render"):
-                app._drain_events()
 
-        play.assert_called_once_with("completed", "ses_1")
-        self.winsound.PlaySound.assert_called_once_with(
-            self._wav_path("completed"), self._play_flags()
+        def render() -> None:
+            timeline.append("render")
+            original_render()
+
+        def schedule(milliseconds: int, callback: Any) -> None:
+            timeline.append("schedule")
+            original_single_shot(milliseconds, callback)
+
+        def play(kind: str, session_id: str) -> bool:
+            state = app.store.get(self.server, session_id)
+            card = app.cards.get((self.server, session_id))
+            observed.append(
+                (kind, state.status, card.indicator.status if card else "missing")
+            )
+            timeline.append("play")
+            return True
+
+        with (
+            mock.patch.object(app, "_render", side_effect=render),
+            mock.patch.object(widget.QTimer, "singleShot", side_effect=schedule),
+            mock.patch.object(app.sounds, "play", side_effect=play) as play_mock,
+        ):
+            app._drain_events()
+
+            self.assertEqual(timeline, ["render", "schedule"])
+            play_mock.assert_not_called()
+            self.assertEqual(
+                app._pending_notification_intents, [("completed", "ses_1")]
+            )
+            self.assertEqual(app.store.get(self.server, "ses_1").status, "idle")
+            self.assertEqual(
+                app.cards[(self.server, "ses_1")].indicator.status, "idle"
+            )
+
+            self.app.processEvents()
+
+        self.assertEqual(timeline, ["render", "schedule", "play"])
+        self.assertEqual(observed, [("completed", "idle", "idle")])
+        play_mock.assert_called_once_with("completed", "ses_1")
+
+    def test_notification_intents_keep_queue_order_across_multiple_drains(self) -> None:
+        app = self.make_app()
+        app.tui_roots = [
+            *self._root("ses_1"),
+            *self._root("ses_2"),
+            *self._root("ses_3"),
+        ]
+        completed_events = (
+            (
+                "event",
+                self.server,
+                {
+                    "type": "session.status",
+                    "data": {"sessionID": "ses_2", "status": "busy"},
+                },
+            ),
+            (
+                "event",
+                self.server,
+                {
+                    "type": "session.status",
+                    "data": {"sessionID": "ses_2", "status": "idle"},
+                },
+            ),
         )
+
+        with (
+            mock.patch.object(app.sounds, "play") as play,
+            mock.patch.object(
+                widget.QTimer,
+                "singleShot",
+                wraps=widget.QTimer.singleShot,
+            ) as single_shot,
+        ):
+            app.events.put(self._question_event("ses_1", "form_1"))
+            app._drain_events()
+            for event in completed_events:
+                app.events.put(event)
+            app._drain_events()
+            app.events.put(self._question_event("ses_3", "form_3"))
+            app._drain_events()
+
+            play.assert_not_called()
+            single_shot.assert_called_once()
+            self.assertEqual(
+                app._pending_notification_intents,
+                [
+                    ("question", "ses_1"),
+                    ("completed", "ses_2"),
+                    ("question", "ses_3"),
+                ],
+            )
+
+            self.app.processEvents()
+
+        self.assertEqual(
+            play.call_args_list,
+            [
+                mock.call("question", "ses_1"),
+                mock.call("completed", "ses_2"),
+                mock.call("question", "ses_3"),
+            ],
+        )
+
+    def test_close_cancels_pending_notification_flush(self) -> None:
+        app = self.make_app()
+        app.tui_roots = self._root()
+
+        with mock.patch.object(app.sounds, "play") as play:
+            app.events.put(self._question_event())
+            app._drain_events()
+            play.assert_not_called()
+
+            app.close()
+            self.app.processEvents()
+
+        play.assert_not_called()
 
     def test_permission_signal_does_not_play(self) -> None:
         app = self.make_app()
@@ -3946,6 +4096,7 @@ class SoundWiringTests(unittest.TestCase):
         with mock.patch.object(app, "_render"):
             app.events.put(self._question_event())
             app._drain_events()
+            self.app.processEvents()
 
         self.winsound.PlaySound.assert_not_called()
 
@@ -3978,6 +4129,7 @@ class SoundWiringTests(unittest.TestCase):
                 )
             )
             app._drain_events()
+            self.app.processEvents()
 
         self.assertEqual(
             self.winsound.PlaySound.call_args_list,
@@ -3993,6 +4145,7 @@ class SoundWiringTests(unittest.TestCase):
         with mock.patch.object(app, "_render"):
             app.events.put(self._question_event())
             app._drain_events()
+            self.app.processEvents()
 
         self.winsound.PlaySound.assert_called_once()
         self.winsound.MessageBeep.assert_not_called()
