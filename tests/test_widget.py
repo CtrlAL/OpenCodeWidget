@@ -181,6 +181,18 @@ class PresentationTests(unittest.TestCase):
         self.assertTrue(tracker.move(15, 10))
         self.assertEqual(tracker.window_position(15, 12), (105, 102))
 
+    def test_drag_tracker_requires_active_press(self):
+        tracker = widget.DragTracker(threshold=4)
+        self.assertFalse(tracker.move(10, 0))
+
+        tracker.press(10, 10, 100, 100)
+        self.assertTrue(tracker.move(15, 10))
+        tracker.cancel()
+
+        self.assertFalse(tracker.active)
+        self.assertFalse(tracker.dragged)
+        self.assertFalse(tracker.move(20, 10))
+
     def test_indicator_visuals_cover_all_states(self):
         self.assertEqual(widget.indicator_visual("busy").symbol, "")
         self.assertTrue(widget.indicator_visual("busy").animated)

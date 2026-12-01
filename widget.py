@@ -258,14 +258,22 @@ class DragTracker:
         self.threshold = threshold
         self.start_pointer = (0, 0)
         self.start_window = (0, 0)
+        self.active = False
         self.dragged = False
 
     def press(self, pointer_x: int, pointer_y: int, window_x: int, window_y: int) -> None:
         self.start_pointer = (pointer_x, pointer_y)
         self.start_window = (window_x, window_y)
+        self.active = True
+        self.dragged = False
+
+    def cancel(self) -> None:
+        self.active = False
         self.dragged = False
 
     def move(self, pointer_x: int, pointer_y: int) -> bool:
+        if not self.active:
+            return False
         dx = pointer_x - self.start_pointer[0]
         dy = pointer_y - self.start_pointer[1]
         if max(abs(dx), abs(dy)) > self.threshold:
@@ -2203,6 +2211,9 @@ class AuroraWindow(QWidget):
             self._unhover(hover_key)
         if card is None:
             # Only header/logo/title targets own the shared drag tracker.
+            if kind == QEvent.MouseButtonDblClick:
+                self.drag.cancel()
+                return True
             if kind == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
                 x, y = _global_position(event)
                 self.drag.press(x, y, self.x(), self.y())
@@ -2213,7 +2224,8 @@ class AuroraWindow(QWidget):
                     left, top = self.drag.window_position(x, y)
                     self.move(left, top)
                 return True
-            if kind == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton:
+            if kind in (QEvent.MouseButtonRelease, QEvent.Leave):
+                self.drag.cancel()
                 return True
             return super().eventFilter(obj, event)
 

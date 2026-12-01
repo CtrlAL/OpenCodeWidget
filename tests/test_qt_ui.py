@@ -104,6 +104,17 @@ class QtTestCase(unittest.TestCase):
         )
 
     @staticmethod
+    def mouse_double_click(x: int, y: int) -> QMouseEvent:
+        return QMouseEvent(
+            QEvent.MouseButtonDblClick,
+            QPointF(x, y),
+            QPointF(x, y),
+            Qt.LeftButton,
+            Qt.LeftButton,
+            Qt.NoModifier,
+        )
+
+    @staticmethod
     def mouse_move(x: int, y: int) -> QMouseEvent:
         return QMouseEvent(
             QEvent.MouseMove,
@@ -539,6 +550,18 @@ class SessionCardTests(QtTestCase):
 
 class CardClickStabilityTests(QtTestCase):
     """Card clicks navigate; only header targets own window dragging."""
+
+    def test_header_double_click_cancels_stale_drag_origin(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+
+        with mock.patch.object(window, "move") as move:
+            window.eventFilter(window.header, self.mouse_press(100, 100))
+            window.eventFilter(window.header, self.mouse_release())
+            window.eventFilter(window.header, self.mouse_double_click(102, 102))
+            window.eventFilter(window.header, self.mouse_move(105, 103))
+
+        move.assert_not_called()
+        window.close()
 
     def test_every_card_target_click_focuses_without_moving_the_window(self) -> None:
         window = widget.AuroraWindow(autostart=False)
