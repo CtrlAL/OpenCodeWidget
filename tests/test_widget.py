@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import threading
 import time
 import unittest
@@ -1196,6 +1197,53 @@ class TuiPollWorkerTests(unittest.TestCase):
 
 
 class ProcessSelectionTests(unittest.TestCase):
+    def test_fast_process_snapshot_never_enriches_command_lines(self):
+        processes = [
+            widget.ProcessInfo(20, 30, "opencode.exe"),
+            widget.ProcessInfo(30, 1, "WindowsTerminal.exe"),
+        ]
+        with (
+            mock.patch.object(
+                widget, "_list_processes_toolhelp", return_value=processes
+            ) as toolhelp,
+            mock.patch.object(
+                widget,
+                "_run_hidden",
+                side_effect=AssertionError("fast snapshot must not run subprocesses"),
+            ) as run_hidden,
+        ):
+            result = widget.list_processes()
+
+        self.assertEqual(result, processes)
+        toolhelp.assert_called_once_with()
+        run_hidden.assert_not_called()
+
+    def test_command_line_enrichment_remains_available_for_discovery(self):
+        processes = [
+            widget.ProcessInfo(20, 30, "opencode.exe"),
+            widget.ProcessInfo(30, 1, "WindowsTerminal.exe"),
+        ]
+        completed = subprocess.CompletedProcess(
+            [],
+            0,
+            stdout=json.dumps(
+                {
+                    "ProcessId": 20,
+                    "CommandLine": 'opencode.exe "F:\\Projects\\Alpha"',
+                }
+            ),
+            stderr="",
+        )
+        with (
+            mock.patch.object(widget, "list_processes", return_value=processes),
+            mock.patch.object(widget, "_run_hidden", return_value=completed) as run_hidden,
+        ):
+            result = widget.list_processes_with_command_lines()
+
+        self.assertEqual(result[0].command_line, 'opencode.exe "F:\\Projects\\Alpha"')
+        self.assertEqual(result[1].command_line, "")
+        self.assertEqual(run_hidden.call_args.args[0][0].lower(), "powershell")
+
     def test_choose_tui_prefers_absolute_directory_in_command_line(self):
         processes = [
             widget.ProcessInfo(10, 1, "opencode.exe", "opencode.exe serve --service"),
@@ -2701,7 +2749,7 @@ class NavigationThreadingTests(unittest.TestCase):
         )
         self.assertIsInstance(routed.route_acked_at, float)
 
-    def test_worker_falls_back_with_last_known_pid_when_selected_tui_disappeared(self) -> None:
+    def test_worker_rejects_when_selected_tui_disappeared(self) -> None:
         snapshot = self._captured_snapshot(tui_id="tui_a", tui_pid=4242)
         client = mock.Mock()
         client.list_tuis.return_value = [
@@ -2718,10 +2766,9 @@ class NavigationThreadingTests(unittest.TestCase):
             self.window._navigate_to_session(snapshot)
 
         client.select_session.assert_not_called()
-        # The fresh same-directory registration is inspected before the last
-        # known PID; both must be checked when neither exposes a visible window.
-        choose.assert_any_call([], [], 4242)
-        self.assertEqual(choose.call_count, 2)
+        # Only a fresh same-directory registration is eligible. A stale PID
+        # cannot provide an acknowledged route and therefore is not resolved.
+        choose.assert_called_once_with([], [], 99)
         _, _, payload = self.window.events.get_nowait()
         _, tui_pid, hwnd, message = payload
         self.assertEqual(tui_pid, 4242)
@@ -2736,7 +2783,7 @@ class NavigationThreadingTests(unittest.TestCase):
         activate.assert_not_called()
         show.assert_called_once_with(widget.NAVIGATION_FAILURE_MESSAGE)
 
-    def test_worker_focuses_last_known_pid_without_starting_a_process(self) -> None:
+    def test_worker_rejects_last_known_pid_without_focus_or_process_creation(self) -> None:
         snapshot = self._captured_snapshot(tui_id="tui_a", tui_pid=4242)
         client = mock.Mock()
         client.list_tuis.return_value = []
@@ -2750,6 +2797,16 @@ class NavigationThreadingTests(unittest.TestCase):
             mock.patch.object(widget, "list_processes", return_value=processes),
             mock.patch.object(widget, "list_windows", return_value=windows),
             mock.patch.object(
+                widget,
+                "list_processes_with_command_lines",
+                side_effect=AssertionError("navigation must use fast process metadata"),
+            ) as enriched,
+            mock.patch.object(
+                widget,
+                "_run_hidden",
+                side_effect=AssertionError("navigation must not run subprocesses"),
+            ) as run_hidden,
+            mock.patch.object(
                 widget, "choose_terminal_window", wraps=widget.choose_terminal_window
             ) as choose,
             self._forbid_process_creation() as (
@@ -2761,15 +2818,24 @@ class NavigationThreadingTests(unittest.TestCase):
             self.window._navigate_to_session(snapshot)
 
         client.select_session.assert_not_called()
-        choose.assert_called_once_with(processes, windows, 4242)
+        choose.assert_not_called()
         _, _, payload = self.window.events.get_nowait()
         _, tui_pid, hwnd, message = payload
         self.assertEqual(tui_pid, 4242)
-        self.assertEqual(hwnd, 99)
+        self.assertEqual(hwnd, 0)
         self.assertEqual(message, widget.NAVIGATION_FAILURE_MESSAGE)
+        enriched.assert_not_called()
+        run_hidden.assert_not_called()
         forbidden.assert_not_called()
         create_process.assert_not_called()
         shell_execute.assert_not_called()
+        with (
+            mock.patch.object(widget, "activate_window") as activate,
+            mock.patch.object(self.window, "_show_transient") as show,
+        ):
+            self.window._apply_navigation(*payload)
+        activate.assert_not_called()
+        show.assert_called_once_with(widget.NAVIGATION_FAILURE_MESSAGE)
 
     def test_worker_routes_empty_tui_id_through_visible_same_directory_tui(self) -> None:
         snapshot = self._captured_snapshot(tui_id="", tui_pid=None)
@@ -3469,7 +3535,7 @@ class NavigationThreadingTests(unittest.TestCase):
         activate.assert_called_once_with(99)
         show.assert_called_once_with(widget.NAVIGATION_SUCCESS_MESSAGE)
 
-    def test_apply_navigation_reports_fallback_without_exact_switch(self) -> None:
+    def test_apply_navigation_rejection_never_focuses_or_reports_success(self) -> None:
         snapshot = self._captured_snapshot()
         message = "Exact switch unavailable: plugin not loaded"
         with (
@@ -3482,7 +3548,7 @@ class NavigationThreadingTests(unittest.TestCase):
             self.window._apply_navigation(snapshot, 4242, 77, message)
 
         processes.assert_not_called()
-        activate.assert_called_once_with(77)
+        activate.assert_not_called()
         show.assert_called_once_with(widget.NAVIGATION_FAILURE_MESSAGE)
 
     def test_apply_navigation_activation_exception_is_neutral(self) -> None:

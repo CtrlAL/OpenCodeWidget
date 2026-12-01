@@ -1231,24 +1231,10 @@ def discover_services() -> list[ServiceEndpoint]:
     return endpoints
 
 
-def list_processes() -> list[ProcessInfo]:
-    """Return process identities and OpenCode command lines on Windows."""
+def _list_processes_toolhelp() -> list[ProcessInfo]:
+    """Return process ancestry metadata using only the Win32 Toolhelp API."""
     if os.name != "nt":
         return []
-    command_lines: dict[int, str] = {}
-    script = (
-        "Get-CimInstance Win32_Process | "
-        "Where-Object {$_.Name -eq 'opencode.exe'} | "
-        "Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress"
-    )
-    try:
-        result = _run_hidden(["powershell", "-NoProfile", "-Command", script])
-        if result.stdout.strip():
-            raw = json.loads(result.stdout)
-            for item in raw if isinstance(raw, list) else [raw]:
-                command_lines[int(item["ProcessId"])] = str(item.get("CommandLine") or "")
-    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
-        pass
 
     TH32CS_SNAPPROCESS = 0x00000002
     INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
@@ -1296,13 +1282,45 @@ def list_processes() -> list[ProcessInfo]:
                     int(entry.th32ProcessID),
                     int(entry.th32ParentProcessID),
                     entry.szExeFile,
-                    command_lines.get(int(entry.th32ProcessID), ""),
                 )
             )
             success = kernel32.Process32NextW(snapshot, ctypes.byref(entry))
     finally:
         kernel32.CloseHandle(snapshot)
     return result
+
+
+def list_processes() -> list[ProcessInfo]:
+    """Return fast PID, parent PID, and executable-name metadata."""
+    return _list_processes_toolhelp()
+
+
+def list_processes_with_command_lines() -> list[ProcessInfo]:
+    """Optionally enrich the fast process snapshot for discovery decisions."""
+    processes = list_processes()
+    if os.name != "nt" or not processes:
+        return processes
+    command_lines: dict[int, str] = {}
+    script = (
+        "Get-CimInstance Win32_Process | "
+        "Where-Object {$_.Name -eq 'opencode.exe'} | "
+        "Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress"
+    )
+    try:
+        result = _run_hidden(["powershell", "-NoProfile", "-Command", script])
+        if result.stdout.strip():
+            raw = json.loads(result.stdout)
+            for item in raw if isinstance(raw, list) else [raw]:
+                command_lines[int(item["ProcessId"])] = str(item.get("CommandLine") or "")
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        pass
+    return [
+        dataclasses.replace(
+            process,
+            command_line=command_lines.get(process.pid, process.command_line),
+        )
+        for process in processes
+    ]
 
 
 @dataclass(frozen=True)
@@ -2992,17 +3010,11 @@ class AuroraWindow(QWidget):
             )
 
         if route is None:
-            # A last-known PID may focus an existing window, but without an
-            # acknowledged route this is never reported as a successful switch.
-            hwnd = 0
-            if snapshot.tui_pid is not None:
-                last_window = resolve(snapshot.tui_pid)
-                hwnd = last_window.hwnd if last_window else 0
             self._queue_navigation(
                 snapshot,
                 snapshot.tui_pid,
                 NAVIGATION_FAILURE_MESSAGE,
-                hwnd=hwnd,
+                hwnd=0,
             )
             return
 
@@ -3044,7 +3056,7 @@ class AuroraWindow(QWidget):
     ) -> None:
         route_ok = not message
         activated = True
-        if hwnd:
+        if route_ok and hwnd:
             try:
                 activated = bool(activate_window(hwnd))
             except Exception:
