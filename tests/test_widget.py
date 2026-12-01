@@ -24,6 +24,62 @@ def _sound_path(kind: str) -> str:
     )
 
 
+@contextlib.contextmanager
+def _forbid_process_creation():
+    forbidden = mock.Mock(
+        side_effect=AssertionError("navigation must not start a process")
+    )
+    create_process = mock.Mock(
+        side_effect=AssertionError("navigation must not call CreateProcessW")
+    )
+    shell_execute = mock.Mock(
+        side_effect=AssertionError("navigation must not call ShellExecuteW")
+    )
+    with contextlib.ExitStack() as stack:
+        for namespace, names in (
+            (
+                widget.subprocess,
+                (
+                    "Popen",
+                    "run",
+                    "call",
+                    "check_call",
+                    "check_output",
+                    "getoutput",
+                    "getstatusoutput",
+                ),
+            ),
+            (
+                widget.os,
+                tuple(
+                    name
+                    for name in dir(widget.os)
+                    if name in {"system", "popen", "startfile"}
+                    or name.startswith(("spawn", "exec"))
+                ),
+            ),
+        ):
+            for name in names:
+                if hasattr(namespace, name):
+                    stack.enter_context(mock.patch.object(namespace, name, forbidden))
+
+        windll = getattr(widget.ctypes, "windll", None)
+        for library_name, function_name, replacement in (
+            ("kernel32", "CreateProcessW", create_process),
+            ("shell32", "ShellExecuteW", shell_execute),
+        ):
+            try:
+                library = getattr(windll, library_name)
+                getattr(library, function_name)
+                stack.enter_context(
+                    mock.patch.object(library, function_name, replacement)
+                )
+            except (AttributeError, OSError, TypeError):
+                continue
+
+        yield forbidden, create_process, shell_execute
+
+
 class ProtocolTests(unittest.TestCase):
     def test_parse_service_status_accepts_only_loopback_http_url(self):
         self.assertEqual(
@@ -1197,6 +1253,20 @@ class TuiPollWorkerTests(unittest.TestCase):
 
 
 class ProcessSelectionTests(unittest.TestCase):
+    def test_real_fast_process_snapshot_never_uses_creation_entry_points(self):
+        with _forbid_process_creation() as (
+            forbidden,
+            create_process,
+            shell_execute,
+        ):
+            processes = widget.list_processes()
+
+        self.assertIsInstance(processes, list)
+        self.assertTrue(all(isinstance(item, widget.ProcessInfo) for item in processes))
+        forbidden.assert_not_called()
+        create_process.assert_not_called()
+        shell_execute.assert_not_called()
+
     def test_fast_process_snapshot_never_enriches_command_lines(self):
         processes = [
             widget.ProcessInfo(20, 30, "opencode.exe"),
@@ -1886,30 +1956,8 @@ class NavigationThreadingTests(unittest.TestCase):
 
     @contextlib.contextmanager
     def _forbid_process_creation(self):
-        forbidden = mock.Mock(
-            side_effect=AssertionError("navigation must not start a process")
-        )
-        create_process = mock.Mock()
-        shell_execute = mock.Mock()
-        windll = mock.Mock(
-            kernel32=mock.Mock(CreateProcessW=create_process),
-            shell32=mock.Mock(ShellExecuteW=shell_execute),
-        )
-        with (
-            mock.patch.object(widget.subprocess, "Popen", forbidden, create=True),
-            mock.patch.object(widget.subprocess, "run", forbidden, create=True),
-            mock.patch.object(widget.subprocess, "call", forbidden, create=True),
-            mock.patch.object(widget.subprocess, "check_call", forbidden, create=True),
-            mock.patch.object(widget.subprocess, "check_output", forbidden, create=True),
-            mock.patch.object(widget.os, "system", forbidden, create=True),
-            mock.patch.object(widget.os, "popen", forbidden, create=True),
-            mock.patch.object(widget.os, "startfile", forbidden, create=True),
-            mock.patch.object(widget.os, "spawnv", forbidden, create=True),
-            mock.patch.object(widget.os, "posix_spawn", forbidden, create=True),
-            mock.patch.object(widget.os, "execv", forbidden, create=True),
-            mock.patch.object(widget.ctypes, "windll", windll, create=True),
-        ):
-            yield forbidden, create_process, shell_execute
+        with _forbid_process_creation() as guarded:
+            yield guarded
 
     def test_focus_session_captures_immutable_routing_snapshot(self) -> None:
         snapshot = self._captured_snapshot()
@@ -2712,6 +2760,43 @@ class NavigationThreadingTests(unittest.TestCase):
         )
         self.assertEqual(dataclasses.replace(routed, route_acked_at=None), snapshot)
         self.assertIsInstance(routed.route_acked_at, float)
+
+    def test_navigation_transitively_uses_guarded_fast_process_snapshot(self) -> None:
+        snapshot = self._captured_snapshot(tui_id="tui_a", tui_pid=4242)
+        client = mock.Mock()
+        client.list_tuis.return_value = [
+            widget.TuiRegistration(
+                "tui_a", 4242, r"F:\Projects\Alpha", "ses_root", self.server
+            )
+        ]
+        snapshot = dataclasses.replace(snapshot, client=client)
+        processes = [
+            widget.ProcessInfo(4242, 30, "opencode.exe"),
+            widget.ProcessInfo(30, 1, "WindowsTerminal.exe"),
+        ]
+        windows = [widget.WindowInfo(99, 30, "Terminal")]
+        with (
+            mock.patch.object(
+                widget, "_list_processes_toolhelp", return_value=processes
+            ) as toolhelp,
+            mock.patch.object(widget, "list_windows", return_value=windows),
+            self._forbid_process_creation() as (
+                forbidden,
+                create_process,
+                shell_execute,
+            ),
+        ):
+            self.window._perform_navigation(snapshot)
+
+        toolhelp.assert_called_once_with()
+        forbidden.assert_not_called()
+        create_process.assert_not_called()
+        shell_execute.assert_not_called()
+        client.select_session.assert_called_once_with(
+            "tui_a", "ses_child", snapshot.request_id
+        )
+        _, _, (_, tui_pid, hwnd, message) = self.window.events.get_nowait()
+        self.assertEqual((tui_pid, hwnd, message), (4242, 99, ""))
 
     def test_worker_skips_select_session_when_selected_tui_already_shows_target(self) -> None:
         snapshot = self._captured_snapshot(tui_id="tui_a", tui_pid=4242)
