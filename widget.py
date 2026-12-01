@@ -2185,12 +2185,17 @@ class AuroraWindow(QWidget):
         if kind == QEvent.MouseButtonRelease:
             pressed_on_release = self._pressed_card_target
             self._pressed_card_target = None
-        elif kind == QEvent.Leave or (
+            self.drag.cancel()
+        elif kind == QEvent.Leave:
+            self._pressed_card_target = None
+            self.drag.cancel()
+        elif (
             kind == QEvent.MouseMove
             and hasattr(event, "buttons")
             and not event.buttons()
         ):
             self._pressed_card_target = None
+            self.drag.cancel()
         if obj in self.button_targets:
             if kind == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton:
                 self.button_targets[obj]()
@@ -2225,7 +2230,6 @@ class AuroraWindow(QWidget):
                     self.move(left, top)
                 return True
             if kind in (QEvent.MouseButtonRelease, QEvent.Leave):
-                self.drag.cancel()
                 return True
             return super().eventFilter(obj, event)
 

@@ -563,6 +563,51 @@ class CardClickStabilityTests(QtTestCase):
         move.assert_not_called()
         window.close()
 
+    def test_header_drag_release_over_card_cancels_drag(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        self.addCleanup(window.close)
+        card = widget.SessionCard(window, self.make_row("ses_root"))
+
+        with (
+            mock.patch.object(window, "move") as move,
+            mock.patch.object(window, "focus_session") as focus,
+        ):
+            window.eventFilter(window.header, self.mouse_press(100, 100))
+            window.eventFilter(card.name_label, self.mouse_release())
+            window.eventFilter(window.header, self.mouse_move(130, 120))
+
+        self.assertFalse(window.drag.active)
+        move.assert_not_called()
+        focus.assert_not_called()
+
+    def test_header_drag_leave_over_card_cancels_drag(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        self.addCleanup(window.close)
+        card = widget.SessionCard(window, self.make_row("ses_root"))
+
+        with mock.patch.object(window, "move") as move:
+            window.eventFilter(window.header, self.mouse_press(100, 100))
+            window.eventFilter(card.name_label, QEvent(QEvent.Leave))
+            window.eventFilter(window.header, self.mouse_move(130, 120))
+
+        self.assertFalse(window.drag.active)
+        move.assert_not_called()
+
+    def test_header_drag_buttonless_move_over_card_cancels_drag(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        self.addCleanup(window.close)
+        card = widget.SessionCard(window, self.make_row("ses_root"))
+
+        with mock.patch.object(window, "move") as move:
+            window.eventFilter(window.header, self.mouse_press(100, 100))
+            window.eventFilter(
+                card.name_label, self.mouse_move_without_buttons(102, 102)
+            )
+            window.eventFilter(window.header, self.mouse_move(130, 120))
+
+        self.assertFalse(window.drag.active)
+        move.assert_not_called()
+
     def test_every_card_target_click_focuses_without_moving_the_window(self) -> None:
         window = widget.AuroraWindow(autostart=False)
         row = self.make_row("ses_root")
