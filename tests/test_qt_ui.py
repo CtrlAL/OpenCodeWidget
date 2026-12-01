@@ -428,6 +428,134 @@ class SessionCardTests(QtTestCase):
         self.assertNotIn("3 TUI", card.detail_label.text())
         window.close()
 
+    def test_two_tabs_in_one_tui_render_two_distinct_cards(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        server = "http://127.0.0.1:28894"
+        window.tui_roots = [
+            widget.TuiRegistration(
+                "tui_a",
+                10,
+                "C:/p",
+                "ses_one",
+                server,
+                open_session_ids=("ses_one", "ses_two"),
+            )
+        ]
+        window.store.ensure_tui_roots(window.tui_roots)
+
+        window._render()
+
+        self.assertEqual(
+            set(window.cards),
+            {(server, "ses_one"), (server, "ses_two")},
+        )
+        window.close()
+
+    def test_shared_tab_has_one_card_and_two_owner_count(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        server = "http://127.0.0.1:28894"
+        window.tui_roots = [
+            widget.TuiRegistration(
+                "tui_a",
+                10,
+                "C:/p",
+                "ses_shared",
+                server,
+                open_session_ids=("ses_shared",),
+            ),
+            widget.TuiRegistration(
+                "tui_b",
+                11,
+                "C:/p",
+                "ses_other",
+                server,
+                open_session_ids=("ses_shared", "ses_other"),
+            ),
+        ]
+        window.store.ensure_tui_roots(window.tui_roots)
+
+        window._render()
+
+        shared = window.cards[(server, "ses_shared")]
+        self.assertIn("· 2 TUI", shared.detail_label.text())
+        self.assertEqual(
+            [key for key in window.cards if key == (server, "ses_shared")],
+            [(server, "ses_shared")],
+        )
+        window.close()
+
+    def test_closed_busy_card_is_reused_until_idle_then_removed(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        server = "http://127.0.0.1:28894"
+        opened = widget.TuiRegistration(
+            "tui_a",
+            10,
+            "C:/p",
+            "ses_busy",
+            server,
+            open_session_ids=("ses_busy",),
+        )
+        window.tui_roots = [opened]
+        window.store.bootstrap(
+            server,
+            [{"id": "ses_busy", "title": "Busy"}],
+            {"ses_busy"},
+            {},
+            {},
+        )
+        window._render()
+        card = window.cards[(server, "ses_busy")]
+
+        window.tui_roots = []
+        window._render()
+        self.assertIs(window.cards[(server, "ses_busy")], card)
+
+        window.store.apply_event(
+            server,
+            {
+                "type": "session.status",
+                "data": {"sessionID": "ses_busy", "status": "idle"},
+            },
+        )
+        window._render()
+        self.assertNotIn((server, "ses_busy"), window.cards)
+        window.close()
+
+    def test_card_click_selects_open_tab_owner_preferring_current_target(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        server = "http://127.0.0.1:28894"
+        window.tui_roots = [
+            widget.TuiRegistration(
+                "tui_other",
+                20,
+                "C:/p",
+                "ses_other",
+                server,
+                open_session_ids=("ses_target", "ses_other"),
+            ),
+            widget.TuiRegistration(
+                "tui_current",
+                30,
+                "C:/p",
+                "ses_target",
+                server,
+                open_session_ids=("ses_target",),
+            ),
+        ]
+        state = widget.SessionState(server, "ses_target", title="Target")
+        card = widget.SessionCard(window, widget.DisplayRow(state, 0))
+
+        with mock.patch.object(window, "focus_session") as focus:
+            window.eventFilter(card.name_label, self.mouse_press(1, 1))
+            window.eventFilter(card.name_label, self.mouse_release())
+
+        focus.assert_called_once_with(
+            state,
+            tui_id="tui_current",
+            tui_pid=30,
+        )
+        window.close()
+
     def test_question_parent_card_shows_wait_text_and_question_timer(self) -> None:
         window = widget.AuroraWindow(autostart=False)
         server = "http://127.0.0.1:28894"
@@ -986,7 +1114,7 @@ class ChevronDropdownTests(QtTestCase):
             self.assertNotIn(target, window.button_targets)
         window.close()
 
-    def test_active_demoted_child_auto_expands_parent_and_idle_is_hidden(self) -> None:
+    def test_closed_active_child_card_is_retained_until_idle(self) -> None:
         window = widget.AuroraWindow(autostart=False)
         self.bootstrap(window)
         window.tui_roots = [
@@ -1000,16 +1128,12 @@ class ChevronDropdownTests(QtTestCase):
         )
         window.sync_rows(window.store.visible_rows(window.tui_roots))
         parent = window.cards[(self.server, "ses_root")]
-        self.assertIn(parent.key, window.expanded_keys)
-        child_keys = {
-            target.key
-            for target in window.drag_targets.values()
-            if isinstance(target, widget.SessionChildCard)
-        }
-        self.assertEqual(child_keys, {(self.server, "ses_child")})
+        self.assertIn((self.server, "ses_child"), window.cards)
+        self.assertNotIn(parent.key, window.expanded_keys)
 
         window.store.get(self.server, "ses_child").active = False
         window.sync_rows(window.store.visible_rows(window.tui_roots))
+        self.assertNotIn((self.server, "ses_child"), window.cards)
         self.assertEqual(parent.child_widgets, [])
         self.assertEqual(
             [

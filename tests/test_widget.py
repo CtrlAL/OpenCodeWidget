@@ -379,6 +379,159 @@ class SessionStoreTests(unittest.TestCase):
         rows = self.store.visible_rows(tuis)
         self.assertEqual([row.session_id for row in rows], ["ses_open", "ses_child"])
 
+    def test_visible_roots_are_union_of_every_open_tui_tab(self):
+        self.store.bootstrap(
+            self.server,
+            sessions=[
+                {"id": "ses_one", "title": "One", "location": {"directory": "C:/p"}},
+                {"id": "ses_two", "title": "Two", "location": {"directory": "C:/p"}},
+                {"id": "ses_hidden", "title": "Hidden active"},
+            ],
+            active_ids={"ses_hidden"},
+            messages={},
+            permissions={},
+        )
+        registration = widget.TuiRegistration(
+            "tui_1",
+            10,
+            "C:/p",
+            "ses_one",
+            self.server,
+            open_session_ids=("ses_one", "ses_two"),
+        )
+
+        rows = self.store.visible_rows([registration])
+
+        self.assertEqual(
+            {row.session_id for row in rows if row.depth == 0},
+            {"ses_one", "ses_two"},
+        )
+        self.assertNotIn("ses_hidden", {row.session_id for row in rows})
+
+    def test_open_idle_root_remains_and_closed_idle_root_is_removed(self):
+        self.store.bootstrap(
+            self.server,
+            sessions=[{"id": "ses_idle", "title": "Idle"}],
+            active_ids=set(),
+            messages={},
+            permissions={},
+        )
+        opened = widget.TuiRegistration(
+            "tui_1",
+            10,
+            "C:/p",
+            "ses_idle",
+            self.server,
+            open_session_ids=("ses_idle",),
+        )
+
+        self.assertEqual(
+            [row.session_id for row in self.store.visible_rows([opened])],
+            ["ses_idle"],
+        )
+        self.assertEqual(self.store.visible_rows([]), [])
+
+    def test_closed_busy_root_is_retained_until_first_true_idle(self):
+        opened = widget.TuiRegistration(
+            "tui_1",
+            10,
+            "C:/p",
+            "ses_busy",
+            self.server,
+            open_session_ids=("ses_busy",),
+        )
+        self.store.bootstrap(
+            self.server,
+            sessions=[{"id": "ses_busy", "title": "Busy"}],
+            active_ids={"ses_busy"},
+            messages={},
+            permissions={},
+        )
+        self.store.visible_rows([opened])
+
+        self.assertEqual(
+            [row.session_id for row in self.store.visible_rows([])],
+            ["ses_busy"],
+        )
+        self.store.apply_event(
+            self.server,
+            {
+                "type": "session.status",
+                "data": {"sessionID": "ses_busy", "status": "idle"},
+            },
+        )
+        self.assertEqual(self.store.visible_rows([]), [])
+
+    def test_closed_question_root_waits_for_question_to_clear_after_idle(self):
+        opened = widget.TuiRegistration(
+            "tui_1",
+            10,
+            "C:/p",
+            "ses_waiting",
+            self.server,
+            open_session_ids=("ses_waiting",),
+        )
+        self.store.apply_event(
+            self.server,
+            {
+                "type": "session.status",
+                "data": {"sessionID": "ses_waiting", "status": "busy"},
+            },
+        )
+        self.store.apply_event(
+            self.server,
+            {
+                "type": "form.created",
+                "data": {
+                    "id": "form_1",
+                    "sessionID": "ses_waiting",
+                    "kind": "question",
+                },
+            },
+        )
+        self.store.visible_rows([opened])
+        self.store.visible_rows([])
+        self.store.apply_event(
+            self.server,
+            {
+                "type": "session.status",
+                "data": {"sessionID": "ses_waiting", "status": "idle"},
+            },
+        )
+
+        self.assertEqual(
+            [row.session_id for row in self.store.visible_rows([])],
+            ["ses_waiting"],
+        )
+        self.store.apply_event(
+            self.server,
+            {
+                "type": "form.replied",
+                "data": {"id": "form_1", "sessionID": "ses_waiting"},
+            },
+        )
+        self.assertEqual(self.store.visible_rows([]), [])
+
+    def test_open_id_without_metadata_gets_privacy_safe_placeholder(self):
+        registration = widget.TuiRegistration(
+            "tui_1",
+            10,
+            r"C:\Synthetic\Project",
+            "ses_placeholder",
+            self.server,
+            open_session_ids=("ses_placeholder",),
+        )
+
+        self.store.ensure_tui_roots([registration])
+        state = self.store.get(self.server, "ses_placeholder")
+        snapshot_text = json.dumps(self.store.safe_snapshot([registration]))
+
+        self.assertEqual(state.title, "OpenCode session")
+        self.assertEqual(state.directory, "")
+        self.assertNotIn("ses_placeholder", state.title)
+        self.assertNotIn("ses_placeholder", snapshot_text)
+        self.assertNotIn(r"C:\Synthetic\Project", snapshot_text)
+
     def test_visible_rows_with_tui_without_current_session_hides_active_sessions(self):
         self.store.bootstrap(
             self.server,
@@ -843,6 +996,24 @@ class TuiPollWorkerTests(unittest.TestCase):
         self.assertEqual({event[3] for event in events}, {self.generation})
         client.bootstrap.assert_called_once_with(root_ids=["ses_a"])
 
+    def test_poll_worker_bootstraps_union_of_open_tabs(self) -> None:
+        client = mock.Mock()
+        registration = dataclasses.replace(
+            self.registration,
+            open_session_ids=("ses_a", "ses_b"),
+        )
+        client.list_tuis.return_value = [registration]
+
+        def bootstrap(*_args: Any, **_kwargs: Any) -> tuple[list, set, dict, dict]:
+            self.stop.set()
+            return [], set(), {}, {}
+
+        client.bootstrap.side_effect = bootstrap
+
+        self._run_worker(client)
+
+        client.bootstrap.assert_called_once_with(root_ids=["ses_a", "ses_b"])
+
 
 class ProcessSelectionTests(unittest.TestCase):
     def test_choose_tui_prefers_absolute_directory_in_command_line(self):
@@ -1042,6 +1213,75 @@ class NavigationTests(unittest.TestCase):
         self.assertEqual(registrations[0].current_session_id, "ses_root")
         self.assertEqual(registrations[0].server_url, server)
         self.assertFalse(hasattr(registrations[0], "prompt"))
+
+    def test_parse_tui_registrations_distinguishes_absent_from_explicit_empty_tabs(self):
+        common = {
+            "tuiInstanceID": "tui_a",
+            "pid": 10,
+            "directory": r"C:\Synthetic\Project",
+            "currentSessionID": "ses_current",
+        }
+
+        legacy = widget.parse_tui_registrations({"tuis": [common]})[0]
+        explicit_empty = widget.parse_tui_registrations(
+            {"tuis": [{**common, "openSessionIDs": []}]}
+        )[0]
+
+        self.assertEqual(legacy.open_session_ids, ("ses_current",))
+        self.assertEqual(explicit_empty.open_session_ids, ())
+
+    def test_parse_tui_registrations_filters_malformed_open_tabs_to_immutable_tuple(self):
+        registration = widget.parse_tui_registrations(
+            {
+                "tuis": [
+                    {
+                        "tuiInstanceID": "tui_a",
+                        "pid": 10,
+                        "directory": r"C:\Synthetic\Project",
+                        "currentSessionID": "ses_current",
+                        "openSessionIDs": [
+                            "ses_one",
+                            "",
+                            42,
+                            "ses_one",
+                            "ses_two",
+                        ],
+                    }
+                ]
+            }
+        )[0]
+
+        self.assertEqual(registration.open_session_ids, ("ses_one", "ses_two"))
+        with self.assertRaises((AttributeError, TypeError)):
+            registration.open_session_ids += ("ses_three",)
+
+    def test_choose_tui_registration_prefers_owner_currently_on_target(self):
+        registrations = [
+            widget.TuiRegistration(
+                "tui_b",
+                20,
+                r"C:\Synthetic\Project",
+                "ses_other",
+                open_session_ids=("ses_target", "ses_other"),
+            ),
+            widget.TuiRegistration(
+                "tui_a",
+                10,
+                r"C:\Synthetic\Project",
+                "ses_target",
+                open_session_ids=("ses_target",),
+            ),
+        ]
+
+        choice = widget.choose_tui_registration(
+            registrations,
+            directory=r"C:\Synthetic\Project",
+            root_session_id="ses_target",
+            session_id="ses_target",
+        )
+
+        self.assertEqual(choice.reason, "ok")
+        self.assertEqual(choice.registration.tui_instance_id, "tui_a")
 
     def test_choose_tui_registration_prefers_current_root_session(self):
         registrations = [

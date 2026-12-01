@@ -339,6 +339,7 @@ class SessionState:
     pending_questions: set[str] = field(default_factory=set)
     question_started: float | None = None
     tools: dict[str, tuple[str, float]] = field(default_factory=dict)
+    metadata_loaded: bool = False
 
     @property
     def status(self) -> str:
@@ -385,6 +386,8 @@ class SessionStore:
     def __init__(self, retention_seconds: int = 120) -> None:
         self.retention_seconds = retention_seconds
         self._sessions: dict[tuple[str, str], SessionState] = {}
+        self._open_root_keys: set[tuple[str, str]] = set()
+        self._retained_closed_roots: set[tuple[str, str]] = set()
 
     def get(self, server_url: str, session_id: str) -> SessionState:
         return self._sessions[(server_url, session_id)]
@@ -397,6 +400,33 @@ class SessionStore:
         if key not in self._sessions:
             self._sessions[key] = SessionState(server_url, session_id)
         return self._sessions[key]
+
+    def ensure_tui_roots(self, tuis: Iterable[TuiRegistration]) -> None:
+        """Create privacy-safe placeholders before REST metadata arrives."""
+
+        for registration in tuis:
+            if not registration.server_url:
+                continue
+            for session_id in registration.open_session_ids:
+                self._ensure(registration.server_url, session_id)
+
+    def _current_root_keys(
+        self, tuis: Iterable[TuiRegistration]
+    ) -> set[tuple[str, str]]:
+        keys: set[tuple[str, str]] = set()
+        for registration in tuis:
+            for session_id in registration.open_session_ids:
+                if registration.server_url:
+                    keys.add((registration.server_url, session_id))
+                else:
+                    keys.update(
+                        key for key in self._sessions if key[1] == session_id
+                    )
+        return keys
+
+    @property
+    def visible_root_keys(self) -> set[tuple[str, str]]:
+        return self._open_root_keys | self._retained_closed_roots
 
     def bootstrap(
         self,
@@ -414,6 +444,7 @@ class SessionStore:
                 continue
             seen.add(session_id)
             state = self._ensure(server_url, session_id)
+            state.metadata_loaded = True
             state.title = str(raw.get("title") or state.title)
             location = raw.get("location") or {}
             if isinstance(location, dict):
@@ -487,6 +518,7 @@ class SessionStore:
         signals: set[str] = set()
 
         if event_type in {"session.created", "session.updated"}:
+            state.metadata_loaded = True
             state.title = str(data.get("title") or state.title)
             parent_id = data.get("parentID")
             if parent_id:
@@ -627,16 +659,23 @@ class SessionStore:
         legacy_scope = tuis is None
         tui_list = [] if legacy_scope else list(tuis)
         has_tuis = not legacy_scope
-        root_keys = {
-            (registration.server_url, registration.current_session_id)
-            for registration in tui_list
-            if registration.current_session_id
-        }
-        legacy_root_ids = {
-            registration.current_session_id
-            for registration in tui_list
-            if registration.current_session_id and not registration.server_url
-        }
+        if has_tuis:
+            self.ensure_tui_roots(tui_list)
+            current_root_keys = self._current_root_keys(tui_list)
+            closed_root_keys = self._open_root_keys - current_root_keys
+            for key in closed_root_keys:
+                state = self._sessions.get(key)
+                if state is not None and state.status != "idle":
+                    self._retained_closed_roots.add(key)
+            self._retained_closed_roots.difference_update(current_root_keys)
+            self._open_root_keys = current_root_keys
+            self._retained_closed_roots = {
+                key
+                for key in self._retained_closed_roots
+                if (state := self._sessions.get(key)) is not None
+                and state.status != "idle"
+            }
+        root_keys = self.visible_root_keys
         visible: set[tuple[str, str]] = set()
         for key, state in self._sessions.items():
             if has_tuis:
@@ -644,11 +683,8 @@ class SessionStore:
                     session_id
                     for server_url, session_id in root_keys
                     if server_url == state.server_url
-                } | legacy_root_ids
-                is_open_root = (
-                    state.server_url,
-                    state.session_id,
-                ) in root_keys or state.session_id in legacy_root_ids
+                }
+                is_open_root = (state.server_url, state.session_id) in root_keys
                 if not (
                     is_open_root or self._has_open_ancestor(state, relevant_root_ids)
                 ):
@@ -693,16 +729,16 @@ class SessionStore:
         return rows
 
     def safe_snapshot(
-        self, tuis: Iterable[TuiRegistration] = ()
+        self, tuis: Iterable[TuiRegistration] | None = None
     ) -> list[dict[str, Any]]:
-        registrations = list(tuis)
+        registrations = list(tuis or ())
         result = []
-        for row in self.visible_rows():
+        for row in self.visible_rows(None if tuis is None else registrations):
             state = row.state
             result.append(
                 {
                     "server": urllib.parse.urlsplit(state.server_url).port,
-                    "session": state.session_id,
+                    "session": state.session_id if state.metadata_loaded else "",
                     "project": Path(state.directory).name if state.directory else "",
                     "status": state.status,
                     "tool": state.tool_name,
@@ -711,7 +747,7 @@ class SessionStore:
                     "tui_count": sum(
                         1
                         for registration in registrations
-                        if registration.current_session_id == state.session_id
+                        if state.session_id in registration.open_session_ids
                         and (
                             not registration.server_url
                             or registration.server_url == state.server_url
@@ -739,6 +775,30 @@ class TuiRegistration:
     directory: str
     current_session_id: str | None = None
     server_url: str = ""
+    open_session_ids: tuple[str, ...] = None  # type: ignore[assignment]
+    _open_ids_legacy: bool = field(default=False, compare=False, repr=False)
+
+    def __post_init__(self) -> None:
+        # Direct construction without the new field mirrors a legacy plugin
+        # registration. An explicitly supplied empty tuple remains empty.
+        if self.open_session_ids is None:
+            fallback = (
+                (self.current_session_id,) if self.current_session_id else ()
+            )
+            object.__setattr__(self, "open_session_ids", fallback)
+            object.__setattr__(self, "_open_ids_legacy", True)
+        elif self._open_ids_legacy:
+            if (
+                self.current_session_id
+                and self.current_session_id in self.open_session_ids
+                and self.open_session_ids != (self.current_session_id,)
+            ):
+                object.__setattr__(self, "_open_ids_legacy", False)
+            else:
+                fallback = (
+                    (self.current_session_id,) if self.current_session_id else ()
+                )
+                object.__setattr__(self, "open_session_ids", fallback)
 
 
 @dataclass(frozen=True)
@@ -826,6 +886,19 @@ def parse_tui_registrations(
         if not isinstance(directory, str) or not directory:
             continue
         current = item.get("currentSessionID")
+        if "openSessionIDs" in item:
+            raw_open_ids = item.get("openSessionIDs")
+            open_ids: tuple[str, ...] = ()
+            if isinstance(raw_open_ids, list):
+                open_ids = tuple(
+                    dict.fromkeys(
+                        session_id
+                        for session_id in raw_open_ids
+                        if isinstance(session_id, str) and session_id
+                    )
+                )
+        else:
+            open_ids = None
         result.append(
             TuiRegistration(
                 tui_instance_id=instance_id,
@@ -833,6 +906,7 @@ def parse_tui_registrations(
                 directory=directory,
                 current_session_id=current if isinstance(current, str) and current else None,
                 server_url=server_url,
+                open_session_ids=open_ids,
             )
         )
     return result
@@ -856,13 +930,27 @@ def choose_tui_registration(
     ]
     if not candidates:
         return NavigationChoice(None, "no_tui")
-    exact = [
+    owners = [
         registration
         for registration in candidates
-        if registration.current_session_id in {root_session_id, session_id}
+        if session_id in registration.open_session_ids
+        or root_session_id in registration.open_session_ids
     ]
-    if len(exact) == 1:
-        return NavigationChoice(exact[0], "ok")
+    current_owners = [
+        registration
+        for registration in owners
+        if registration.current_session_id == session_id
+    ]
+    if current_owners:
+        return NavigationChoice(
+            min(current_owners, key=lambda item: (item.pid, item.tui_instance_id)),
+            "ok",
+        )
+    if owners:
+        return NavigationChoice(
+            min(owners, key=lambda item: (item.pid, item.tui_instance_id)),
+            "ok",
+        )
     if len(candidates) == 1:
         return NavigationChoice(candidates[0], "ok")
     return NavigationChoice(None, "ambiguous")
@@ -1326,7 +1414,10 @@ class TuiPollWorker(threading.Thread):
         self.generation = generation
         self.interval = interval
         self.clock = time.monotonic if clock is None else clock
-        self._signature: tuple[tuple[str, int, str | None, str, str], ...] | None = None
+        self._signature: (
+            tuple[tuple[str, int, str | None, str, str, tuple[str, ...]], ...]
+            | None
+        ) = None
 
     def _emit(self, kind: str, payload: Any) -> None:
         self.output.put((kind, self.endpoint.url, payload, self.generation))
@@ -1334,7 +1425,7 @@ class TuiPollWorker(threading.Thread):
     @staticmethod
     def _routing_signature(
         tuis: Iterable[TuiRegistration],
-    ) -> tuple[tuple[str, int, str | None, str, str], ...]:
+    ) -> tuple[tuple[str, int, str | None, str, str, tuple[str, ...]], ...]:
         """Capture every field that can change navigation or root selection."""
         return tuple(
             sorted(
@@ -1345,6 +1436,7 @@ class TuiPollWorker(threading.Thread):
                         registration.current_session_id,
                         registration.directory,
                         registration.server_url,
+                        registration.open_session_ids,
                     )
                     for registration in tuis
                 ),
@@ -1370,9 +1462,13 @@ class TuiPollWorker(threading.Thread):
                 self._signature = signature
                 if changed:
                     snapshot = client.bootstrap(
-                        root_ids=[
-                            tui.current_session_id for tui in tuis if tui.current_session_id
-                        ]
+                        root_ids=list(
+                            dict.fromkeys(
+                                session_id
+                                for tui in tuis
+                                for session_id in tui.open_session_ids
+                            )
+                        )
                     )
                     self._emit("bootstrap", snapshot)
             self.stop_event.wait(self.interval)
@@ -1944,7 +2040,7 @@ class SessionCard(QFrame):
         live_count = sum(
             1
             for registration in self.app.tui_roots
-            if registration.current_session_id == state.session_id
+            if state.session_id in registration.open_session_ids
             and (
                 not registration.server_url
                 or registration.server_url == state.server_url
@@ -2122,10 +2218,10 @@ class AuroraWindow(QWidget):
 
     def dropdown_rows(self, state: SessionState) -> list[DisplayRow]:
         current_ids = {
-            registration.current_session_id
+            session_id
             for registration in self.tui_roots
-            if registration.current_session_id
-            and (
+            for session_id in registration.open_session_ids
+            if (
                 not registration.server_url
                 or registration.server_url == state.server_url
             )
@@ -2149,13 +2245,13 @@ class AuroraWindow(QWidget):
         ]
         if not candidates:
             return None
-        not_showing_target = [
+        showing_target = [
             registration
             for registration in candidates
-            if registration.current_session_id != target_session_id
+            if registration.current_session_id == target_session_id
         ]
         return min(
-            not_showing_target or candidates,
+            showing_target or candidates,
             key=lambda registration: (registration.pid, registration.tui_instance_id),
         )
 
@@ -2170,7 +2266,7 @@ class AuroraWindow(QWidget):
             (
                 registration
                 for registration in self.tui_roots
-                if registration.current_session_id == registration_session_id
+                if registration_session_id in registration.open_session_ids
             ),
             target_session_id,
             card.row.state.server_url,
@@ -2378,6 +2474,7 @@ class AuroraWindow(QWidget):
                         if registration.server_url
                         and registration.server_url != server_url
                     ] + incoming
+                    self.store.ensure_tui_roots(incoming)
                     has_server_tuis = any(
                         not registration.server_url
                         or registration.server_url == server_url
@@ -2473,6 +2570,18 @@ class AuroraWindow(QWidget):
                         registration,
                         current_session_id=override.current_session_id,
                         pid=override.pid,
+                        open_session_ids=(
+                            None
+                            if registration._open_ids_legacy
+                            else tuple(
+                                dict.fromkeys(
+                                    (
+                                        *registration.open_session_ids,
+                                        override.current_session_id,
+                                    )
+                                )
+                            )
+                        ),
                     )
                 )
                 continue
@@ -2509,6 +2618,18 @@ class AuroraWindow(QWidget):
                         previous,
                         current_session_id=override.current_session_id,
                         pid=override.pid,
+                        open_session_ids=(
+                            None
+                            if previous._open_ids_legacy
+                            else tuple(
+                                dict.fromkeys(
+                                    (
+                                        *previous.open_session_ids,
+                                        override.current_session_id,
+                                    )
+                                )
+                            )
+                        ),
                     )
                 )
         return resolved
@@ -2528,22 +2649,13 @@ class AuroraWindow(QWidget):
         rows_by_key = {
             (row.state.server_url, row.session_id): row for row in rows
         }
-        current_keys = {
-            (registration.server_url, registration.current_session_id)
-            for registration in self.tui_roots
-            if registration.current_session_id
-        }
-        legacy_current_ids = {
-            registration.current_session_id
-            for registration in self.tui_roots
-            if registration.current_session_id and not registration.server_url
-        }
+        current_keys = self.store.visible_root_keys
+        current_keys |= self.store._current_root_keys(self.tui_roots)
         card_rows = [
             row
             for row in rows
             if row.depth == 0
             or (row.state.server_url, row.session_id) in current_keys
-            or row.session_id in legacy_current_ids
         ]
         card_keys = {
             (row.state.server_url, row.session_id) for row in card_rows
@@ -2702,7 +2814,7 @@ class AuroraWindow(QWidget):
                 (
                     registration
                     for registration in self.tui_roots
-                    if registration.current_session_id == state.session_id
+                    if state.session_id in registration.open_session_ids
                 ),
                 state.session_id,
                 state.server_url,
@@ -2808,6 +2920,10 @@ class AuroraWindow(QWidget):
                 for item in registrations
                 if snapshot.tui_instance_id
                 and item.tui_instance_id == snapshot.tui_instance_id
+                and (
+                    snapshot.session_id in item.open_session_ids
+                    or snapshot.root_session_id in item.open_session_ids
+                )
             ),
             None,
         )
@@ -2933,7 +3049,16 @@ class AuroraWindow(QWidget):
                 or registration.server_url == snapshot.server_url
             ):
                 changes: dict[str, Any] = {
-                    "current_session_id": snapshot.session_id
+                    "current_session_id": snapshot.session_id,
+                    "open_session_ids": (
+                        None
+                        if registration._open_ids_legacy
+                        else tuple(
+                            dict.fromkeys(
+                                (*registration.open_session_ids, snapshot.session_id)
+                            )
+                        )
+                    ),
                 }
                 if tui_pid is not None and tui_pid != registration.pid:
                     changes["pid"] = tui_pid
@@ -3001,6 +3126,7 @@ def dump_state(seconds: float = 2.0) -> int:
     endpoints = discover_services()
     store = SessionStore()
     tuis: list[TuiRegistration] = []
+    routing_failed = False
     for endpoint in endpoints:
         client = OpenCodeClient(endpoint)
         try:
@@ -3011,10 +3137,11 @@ def dump_state(seconds: float = 2.0) -> int:
             tuis.extend(client.list_tuis())
         except Exception:
             # Diagnostics must survive any per-endpoint routing failure.
-            pass
+            routing_failed = True
     if seconds > 0:
         time.sleep(min(seconds, 5))
-    print(json.dumps(store.safe_snapshot(tuis), ensure_ascii=False, indent=2))
+    snapshot_tuis = None if routing_failed and not tuis else tuis
+    print(json.dumps(store.safe_snapshot(snapshot_tuis), ensure_ascii=False, indent=2))
     return 0 if endpoints else 1
 
 
