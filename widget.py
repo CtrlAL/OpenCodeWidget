@@ -40,7 +40,7 @@ try:
         QTimer,
         QVariantAnimation,
     )
-    from PySide6.QtGui import QBrush, QColor, QPainter, QPen
+    from PySide6.QtGui import QBrush, QColor, QCursor, QPainter, QPen
     from PySide6.QtSvg import QSvgRenderer
     from PySide6.QtWidgets import (
         QApplication,
@@ -2287,6 +2287,16 @@ class AuroraWindow(QWidget):
         self.drag_targets[widget] = card
         widget.installEventFilter(self)
 
+    def _cursor_over_drag_surface(self) -> bool:
+        target = QApplication.widgetAt(QCursor.pos())
+        while target is not None:
+            if target in self.button_targets:
+                return False
+            if target in (self.header, self.title_label, self.logo_icon):
+                return True
+            target = target.parentWidget()
+        return False
+
     def dropdown_rows(self, state: SessionState) -> list[DisplayRow]:
         current_ids = {
             session_id
@@ -2352,7 +2362,8 @@ class AuroraWindow(QWidget):
             self.drag.cancel()
         elif kind == QEvent.Leave:
             self._pressed_card_target = None
-            self.drag.cancel()
+            if not self.drag.active or not self._cursor_over_drag_surface():
+                self.drag.cancel()
         elif (
             kind == QEvent.MouseMove
             and hasattr(event, "buttons")

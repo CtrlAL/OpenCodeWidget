@@ -21,10 +21,11 @@ from PySide6.QtCore import (  # noqa: E402
     QEasingCurve,
     QEvent,
     QPointF,
+    QPoint,
     QSize,
     Qt,
 )
-from PySide6.QtGui import QImage, QMouseEvent  # noqa: E402
+from PySide6.QtGui import QCursor, QImage, QMouseEvent  # noqa: E402
 from PySide6.QtSvg import QSvgRenderer  # noqa: E402
 from PySide6.QtWidgets import QApplication, QFrame, QLabel, QWidget  # noqa: E402
 
@@ -712,6 +713,17 @@ class SessionCardTests(QtTestCase):
 class CardClickStabilityTests(QtTestCase):
     """Card clicks navigate; only header targets own window dragging."""
 
+    def _leave_with_cursor_over(
+        self, window: widget.AuroraWindow, source: QWidget, target: QWidget | None
+    ) -> None:
+        with (
+            mock.patch.object(QCursor, "pos", return_value=QPoint(1, 1)),
+            mock.patch.object(
+                widget.QApplication, "widgetAt", return_value=target
+            ),
+        ):
+            window.eventFilter(source, QEvent(QEvent.Leave))
+
     def test_active_header_gesture_preserves_position_during_resize(self) -> None:
         window = widget.AuroraWindow(autostart=False)
         self.addCleanup(window.close)
@@ -732,6 +744,63 @@ class CardClickStabilityTests(QtTestCase):
 
         self.assertEqual(window.y(), 300)
         move.assert_not_called()
+
+    def test_title_leave_to_logo_preserves_drag_during_resize(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        self.addCleanup(window.close)
+        window.setGeometry(100, 300, window.WIDTH, 200)
+        window.positioned = True
+
+        with (
+            mock.patch.object(QCursor, "pos", return_value=QPoint(1, 1)),
+            mock.patch.object(
+                widget.QApplication, "widgetAt", return_value=window.logo_icon
+            ),
+            mock.patch.object(
+                widget, "get_work_area", return_value=(0, 0, 1920, 1000)
+            ),
+            mock.patch.object(window, "move") as move,
+        ):
+            window.eventFilter(window.title_label, self.mouse_press(100, 100))
+            window.eventFilter(window.title_label, QEvent(QEvent.Leave))
+            self.assertTrue(window.drag.active)
+            window._resize_for_cards()
+
+        self.assertEqual(window.y(), 300)
+        move.assert_not_called()
+
+    def test_logo_leave_to_blank_header_preserves_drag(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        self.addCleanup(window.close)
+
+        with mock.patch.object(
+            widget.QApplication, "widgetAt", return_value=window.header
+        ):
+            window.eventFilter(window.logo_icon, self.mouse_press(100, 100))
+            window.eventFilter(window.logo_icon, QEvent(QEvent.Leave))
+
+        self.assertTrue(window.drag.active)
+
+    def test_header_child_leave_to_button_cancels_drag(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        self.addCleanup(window.close)
+
+        for source in (window.logo_icon, window.title_label):
+            with self.subTest(source=source):
+                window.eventFilter(source, self.mouse_press(100, 100))
+                self._leave_with_cursor_over(window, source, window.mute_button)
+                self.assertFalse(window.drag.active)
+
+    def test_leave_to_button_card_or_outside_cancels_drag(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        self.addCleanup(window.close)
+        card = widget.SessionCard(window, self.make_row("ses_root"))
+
+        for target in (window.close_button, card, None):
+            with self.subTest(target=target):
+                window.eventFilter(window.header, self.mouse_press(100, 100))
+                self._leave_with_cursor_over(window, window.header, target)
+                self.assertFalse(window.drag.active)
 
     def test_header_double_click_cancels_stale_drag_origin(self) -> None:
         window = widget.AuroraWindow(autostart=False)
