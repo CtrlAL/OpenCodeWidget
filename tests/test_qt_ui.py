@@ -745,6 +745,37 @@ class CardClickStabilityTests(QtTestCase):
         self.assertEqual(window.y(), 300)
         move.assert_not_called()
 
+    def test_released_native_drag_preserves_manual_position_on_resize(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        self.addCleanup(window.close)
+        window.setGeometry(100, 100, window.WIDTH, 200)
+        window.positioned = True
+
+        with mock.patch.object(
+            widget, "get_work_area", return_value=(0, 0, 1920, 1000)
+        ):
+            window.eventFilter(window.header, self.mouse_press(100, 100))
+            window.eventFilter(window.header, self.mouse_move(100, 300))
+            self.assertTrue(window.drag.dragged)
+            window.eventFilter(window.header, self.mouse_release())
+            self.assertFalse(window.drag.active)
+            self.assertFalse(window.drag.dragged)
+
+            window._resize_for_cards()
+
+        self.assertEqual(window.y(), 300)
+        self.assertTrue(window.user_positioned)
+
+    def test_press_without_drag_does_not_mark_manual_position(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        self.addCleanup(window.close)
+        window.positioned = True
+
+        window.eventFilter(window.header, self.mouse_press(100, 100))
+        window.eventFilter(window.header, self.mouse_release())
+
+        self.assertFalse(window.user_positioned)
+
     def test_title_leave_to_logo_preserves_drag_during_resize(self) -> None:
         window = widget.AuroraWindow(autostart=False)
         self.addCleanup(window.close)
@@ -1355,6 +1386,20 @@ class ChevronDropdownTests(QtTestCase):
 
 
 class AuroraWindowTests(QtTestCase):
+    def test_initial_resize_places_unpositioned_window_at_work_area_bottom(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        self.addCleanup(window.close)
+
+        with mock.patch.object(
+            widget, "get_work_area", return_value=(0, 0, 1920, 1000)
+        ):
+            window._resize_for_cards()
+
+        self.assertTrue(window.positioned)
+        self.assertEqual(window.x(), 1920 - window.WIDTH - 12)
+        self.assertEqual(window.y() + window.height(), 1000 - 12)
+        self.assertFalse(window.user_positioned)
+
     def test_window_is_390px_frameless_and_topmost(self) -> None:
         window = widget.AuroraWindow(autostart=False)
         self.assertEqual(window.width(), 390)

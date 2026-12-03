@@ -2191,6 +2191,9 @@ class AuroraWindow(QWidget):
             lambda: self.muted,
         )
         self.drag = DragTracker()
+        # Set only after a real threshold-crossing drag move.  A released
+        # manual position must not be mistaken for an unpositioned window.
+        self.user_positioned = False
         self.hover_key: tuple[str, str] | None = None
         self.positioned = False
         self.connection_message = "Discovering OpenCode…"
@@ -2402,6 +2405,7 @@ class AuroraWindow(QWidget):
                 x, y = _global_position(event)
                 if self.drag.move(x, y):
                     left, top = self.drag.window_position(x, y)
+                    self.user_positioned = True
                     self.move(left, top)
                 return True
             if kind in (QEvent.MouseButtonRelease, QEvent.Leave):
@@ -2889,9 +2893,13 @@ class AuroraWindow(QWidget):
             self.move(right - self.WIDTH - 12, work_bottom - height - 12)
             self.positioned = True
         elif height != old_height and not gesture_active:
-            new_top = old_top + old_height - height
-            new_top = max(work_top, min(new_top, work_bottom - height))
-            self.move(self.x(), new_top)
+            if self.user_positioned:
+                new_top = max(work_top, min(old_top, work_bottom - height))
+            else:
+                new_top = old_top + old_height - height
+                new_top = max(work_top, min(new_top, work_bottom - height))
+            if new_top != old_top:
+                self.move(self.x(), new_top)
 
     def _hover(self, key: tuple[str, str]) -> None:
         if self.hover_key == key:
