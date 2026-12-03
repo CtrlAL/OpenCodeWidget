@@ -451,6 +451,77 @@ class DocumentationTests(unittest.TestCase):
             permission_sound.search(text), "README claims a permission sound"
         )
 
+    def test_readme_documents_open_tab_lifecycle_without_history(self) -> None:
+        text = " ".join(read(README).lower().split())
+        requirements = {
+            "open session ids": r"opensessionids",
+            "tabs disabled fallback": (
+                r"(?:tabs|вкладк)[^.\n]{0,100}"
+                r"(?:disabled|отключ)[^.\n]{0,100}"
+                r"(?:currentsessionid|текущ(?:ая|ую) сесси)"
+            ),
+            "open idle remains": (
+                r"idle[^.\n]{0,100}(?:оста(?:ётся|ется)|видим)"
+                r"|(?:оста(?:ётся|ется)|видим)[^.\n]{0,100}idle"
+            ),
+            "closed idle removed": (
+                r"(?:закрыт|closed)[^.\n]{0,100}idle[^.\n]{0,100}"
+                r"(?:удал|исчез|remove)"
+            ),
+            "closed busy retained to idle": (
+                r"(?:закрыт|closed)[^.\n]{0,120}"
+                r"(?:busy|работ|ожида)[^.\n]{0,120}"
+                r"(?:до|until)[^.\n]{0,80}idle"
+            ),
+            "no historical retention": (
+                r"(?:"
+                r"(?:не ввод|не использ|нет|отсутств)[^.\n]{0,100}"
+                r"(?:истор|часов|hour|recent|недавн)"
+                r"|(?:истор|часов|hour|recent|недавн)[^.\n]{0,100}"
+                r"(?:не ввод|не использ|нет|отсутств)"
+                r")"
+            ),
+        }
+        for name, pattern in requirements.items():
+            with self.subTest(name=name):
+                self.assertRegex(text, pattern)
+        self.assertNotRegex(
+            text,
+            r"(?:только текущ(?:ая|ую) сесси|current session only)",
+            "README must not describe current-session-only roots",
+        )
+
+    def test_readme_documents_dropdown_notifications_and_navigation_contract(self) -> None:
+        text = " ".join(read(README).lower().split())
+        requirements = {
+            "dropdown active waiting only": (
+                r"(?:список|dropdown)[^.\n]{0,160}"
+                r"(?:active/waiting|активн[^.\n]{0,30}ожидающ)"
+            ),
+            "focus does not suppress sound": (
+                r"(?:фокус|focus)[^.\n]{0,120}"
+                r"(?:не подавляет|не блокирует|does not suppress)"
+            ),
+            "visual before both sounds": (
+                r"(?:визуал|состояни|карточк)[^.\n]{0,120}"
+                r"(?:раньше|до|precede)[^.\n]{0,120}"
+                r"(?:question\.wav|completed\.wav|зву)"
+            ),
+            "click has no powershell or subprocess": (
+                r"(?:клик|click)[^.\n]{0,180}"
+                r"(?:не запуска|без)[^.\n]{0,80}"
+                r"(?:powershell|subprocess|терминал)"
+            ),
+            "double click and ordinary drag": (
+                r"(?:двойн|double)[^.\n]{0,100}"
+                r"(?:не перемещ|no movement|ничего)[^.\n]{0,160}"
+                r"(?:перетаск|drag)"
+            ),
+        }
+        for name, pattern in requirements.items():
+            with self.subTest(name=name):
+                self.assertRegex(text, pattern)
+
     def test_readme_documents_diagnostics(self) -> None:
         source = read(README)
         for fragment in (

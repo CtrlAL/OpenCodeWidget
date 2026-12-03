@@ -45,25 +45,22 @@ was opened in the same project (the active TUI was left running). Only routing
 metadata was read; no prompts, responses, tool payloads, full paths, secrets, or
 environment values were captured.
 
-1. `listTuis` returned two registrations. The verification TUI had PID 26588
-   and a current session ending in `6yWSGU2U`.
-2. A completed child session ending in `GXcpxidF` with a matching session
-   directory was selected from `/api/session`.
-3. `selectSession` returned `acknowledged: true`. `listTuis` then showed the
-   same PID 26588 with `currentSessionID` exactly equal to that child, and the
-   route verification succeeded.
+1. `listTuis` returned two registrations. Routing and process identifiers were
+   intentionally omitted from this record.
+2. A completed child session with a matching session directory was selected
+   from `/api/session`.
+3. `selectSession` returned `acknowledged: true`; bounded route verification
+   succeeded without recording session or process identifiers.
 4. `selectSession` was called again to restore the original session. It
-   returned `acknowledged: true`, route verification succeeded, and the final
-   `listTuis` showed PID 26588 back at the original session ending in
-   `6yWSGU2U`. The pre-existing TUI also remained at that session.
+   returned `acknowledged: true` and bounded route verification succeeded.
 
 This confirms exact child-session navigation in an already running TUI, with
-acknowledgement and unchanged terminal PID.
+acknowledgement and unchanged process identity.
 
 After the threading/installer fixes, the runtime was reinstalled and the same
 check was repeated from the installed venv: the selected child was acknowledged,
-the route was exact, the TUI PID stayed 26588, and the original session was
-restored with `session_exact: true`. Only routing metadata was recorded.
+the route was exact, and the original session was restored. Only routing
+metadata was recorded.
 
 ## Automated/headless verification for Task 8 (2026-11-30)
 
@@ -125,14 +122,10 @@ Static/automated evidence for the new behavior:
   `test_event_for_registration_of_other_server_does_not_play`,
   `test_event_for_session_outside_open_chats_does_not_play`, and the explicitly
   silent `test_permission_signal_does_not_play`.
-- Mute, focus, and debounce: `SoundPlayer.play` checks the muted/focused
-  callbacks, a per-`(session, kind)` cooldown, WAV existence, and a safe
-  `winsound` fallback. Covered by
-  `test_muted_and_active_window_suppress_real_play_sound`,
-  `test_mute_and_focus_suppress_sound`,
-  `test_plays_each_kind_once_per_session_within_cooldown`,
-  `test_play_sound_error_does_not_consume_cooldown`, and
-  `test_missing_winsound_does_not_crash`.
+- Mute and debounce: the sound player checks mute, a per-`(session, kind)`
+  cooldown, WAV existence, and a safe `winsound` fallback. Earlier
+  focus-suppression assertions are historical and are not the current
+  contract; focus must not suppress either notification.
 - Privacy: event reduction drops form answers and payloads, TUI parsing keeps
   only routing metadata, and `safe_snapshot()` adds only boolean `question` and
   count `tui_count`. Covered by
@@ -144,7 +137,7 @@ Static/automated evidence for the new behavior:
   `test_dump_state_uses_fresh_tuis_and_suppresses_rpc_errors`.
 - Documentation tests locate the Russian section by distinctive
   open/questions/sounds tokens, assert the `?`/pending-question wording, both
-  sound names with their purposes, mute/focus suppression, active/waiting
+  sound names with their purposes, mute/debounce policy and focus independence,
   subagents, the one-time TUI restart, and the exact neutral navigation
   phrases. They inspect the combined sound bullet and reject `permission` or
   `разреш` there, reject `needs permission` and natural permission-sound
@@ -277,3 +270,23 @@ credentials, or environment values were recorded.
 
 This completes the live question, sound, and exact-navigation checks required by
 the approved design while retaining only boolean verification outcomes.
+
+## Automated verification for Task 7 (2026-12-03)
+
+This subsection records only fresh automated aggregate results. It is separate
+from the historical live evidence above; no new live acceptance was performed.
+
+- Python headless suite: **242 tests, 242 passed, 0 failed**.
+- Plugin suite: **30 tests, 30 passed, 0 failed**.
+- `compileall`: **pass**.
+- `git diff --check`: **pass**.
+- Documentation contracts: **pass** — open TUI tabs and the tabs-disabled
+  fallback, idle/closed-busy lifecycle without history, active/waiting
+  dropdown filtering, focus-independent muted/debounced notifications with
+  visual-before-sound ordering, subprocess-free click navigation, and
+  double-click/ordinary-drag wording are covered.
+- Privacy wording preserved: **pass** — no prompts, responses, tool payloads,
+  secrets, environment values, or full paths were added to this record.
+
+Live acceptance of the Task 7 tab lifecycle, notification ordering, click
+latency/process behavior, and drag behavior remains **pending**.
