@@ -298,3 +298,20 @@ passed, and the widget was restarted without restarting OpenCode services.
   process behavior, and drag behavior remains **pending**; these require
   observing the live widget/TUI interaction and are not inferred from the
   aggregate probe.
+
+## Automated and deployment verification for Pin (2026-12-03)
+
+- Fresh Python headless suite: **270 tests, 270 passed, 0 failed**.
+- Targeted Pin tests: **11 passed**; drag/manual-position tests: **26 passed**;
+  documentation contract tests: **9 passed**.
+- Plugin suite: **30 tests, 30 passed, 0 failed**.
+- `compileall`: **pass**; `git diff --check`: **pass**.
+- Deployment with service restart skipped: **pass** — source/installed widget
+  SHA matched, the Pin asset was present, installed compilation passed, and the
+  installed runtime was running.
+- Privacy-safe aggregate probe: **1 service, 3 registered TUIs**. Raw output
+  was suppressed; no identifiers, PIDs, paths, coordinates, prompts,
+  responses, or screen contents were recorded.
+- Manual one-monitor Pin acceptance: **pending**; no live manual pass claimed.
+- Manual two-monitor, negative-coordinate, and work-area-change acceptance:
+  **pending**; no live manual pass claimed.
