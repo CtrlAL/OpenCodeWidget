@@ -455,7 +455,7 @@ class DocumentationTests(unittest.TestCase):
         text = " ".join(read(README).lower().split())
         requirements = {
             "open session ids": r"opensessionids",
-            "every open tab becomes a root card": (
+            "all open tabs become root cards": (
                 r"(?:кажд(?:ая|ая)|валидн(?:ая|ые)|every)[^.\n]{0,80}"
                 r"opensessionids[^.\n]{0,120}"
                 r"(?:корнев|верхнеуровн)[^.\n]{0,60}(?:карточ|card)"
@@ -500,20 +500,30 @@ class DocumentationTests(unittest.TestCase):
         for name, pattern in requirements.items():
             with self.subTest(name=name):
                 self.assertRegex(text, pattern)
-        self.assertNotRegex(
-            text,
+        current_only_patterns = (
+            # Keep the explicit restriction check bilingual: an English
+            # mutation must not evade the Russian contract assertions.
+            r"opensessionids[^.\n]{0,100}"
+            r"(?:contains|includes?)[^.\n]{0,40}only[^.\n]{0,80}"
+            r"currentsessionid",
+            r"opensessionids[^.\n]{0,100}only[^.\n]{0,80}"
+            r"currentsessionid",
+            r"only[^.\n]{0,80}currentsessionid[^.\n]{0,80}"
+            r"opensessionids",
+            r"opensessionids[^.\n]{0,100}"
+            r"(?:содержит|включает)[^.\n]{0,40}только[^.\n]{0,80}"
+            r"(?:currentsessionid|текущ(?:ая|ую)?\s*сесси)",
             r"(?:только текущ(?:ая|ую) сесси|current session only)",
-            "README must not describe current-session-only roots",
         )
         for sentence in re.split(r"[.!?]", text):
-            if (
-                "opensessionids" in sentence
-                and re.search(
-                    r"(?:содержит только|только)[^.\n]{0,50}"
-                    r"currentsessionid|currentsessionid[^.\n]{0,50}только",
-                    sentence,
-                )
-                and not re.search(r"(?:tabs|вкладк)[^.\n]{0,40}(?:отключ|disabled)", sentence)
+            if "opensessionids" not in sentence:
+                continue
+            is_tabs_disabled_fallback = re.search(
+                r"(?:tabs|вкладк)[^.\n]{0,40}(?:отключ|disabled)",
+                sentence,
+            )
+            if not is_tabs_disabled_fallback and any(
+                re.search(pattern, sentence) for pattern in current_only_patterns
             ):
                 self.fail(
                     "README limits openSessionIDs to currentSessionID outside "
