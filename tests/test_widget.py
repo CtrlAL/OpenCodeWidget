@@ -15,7 +15,70 @@ from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PySide6.QtCore import QPoint, QRect, QSize
+
 import widget  # noqa: E402
+
+
+class PinGeometryTests(unittest.TestCase):
+    def test_pin_anchors_returns_eight_clockwise_points_for_one_monitor(self):
+        anchors = widget.pin_anchors(QRect(0, 0, 1920, 1080), QSize(390, 206))
+
+        self.assertEqual(
+            list(anchors),
+            [
+                "top-left",
+                "top",
+                "top-right",
+                "right",
+                "bottom-right",
+                "bottom",
+                "bottom-left",
+                "left",
+            ],
+        )
+        self.assertEqual(anchors["top-left"], QPoint(0, 0))
+        self.assertEqual(anchors["top"], QPoint(765, 0))
+        self.assertEqual(anchors["top-right"], QPoint(1530, 0))
+        self.assertEqual(anchors["right"], QPoint(1530, 437))
+        self.assertEqual(anchors["bottom-right"], QPoint(1530, 874))
+        self.assertEqual(anchors["bottom"], QPoint(765, 874))
+        self.assertEqual(anchors["bottom-left"], QPoint(0, 874))
+        self.assertEqual(anchors["left"], QPoint(0, 437))
+
+    def test_pin_anchors_preserves_negative_screen_origin(self):
+        anchors = widget.pin_anchors(QRect(-1920, -1080, 1920, 1080), QSize(390, 206))
+
+        self.assertEqual(anchors["top-left"], QPoint(-1920, -1080))
+        self.assertEqual(anchors["top"], QPoint(-1155, -1080))
+        self.assertEqual(anchors["right"], QPoint(-390, -643))
+        self.assertEqual(anchors["bottom-right"], QPoint(-390, -206))
+
+    def test_pin_anchors_clamps_when_work_area_is_smaller_than_widget(self):
+        anchors = widget.pin_anchors(QRect(100, 200, 80, 60), QSize(390, 206))
+
+        self.assertEqual(set(anchors.values()), {QPoint(100, 200)})
+
+    def test_nearest_pin_anchor_selects_each_anchor(self):
+        anchors = widget.pin_anchors(QRect(0, 0, 1920, 1080), QSize(390, 206))
+
+        for name, point in anchors.items():
+            with self.subTest(name=name):
+                selected_name, selected_point = widget.nearest_pin_anchor(
+                    QPoint(point.x() + 1, point.y() - 1), anchors
+                )
+                self.assertEqual((selected_name, selected_point), (name, point))
+
+    def test_nearest_pin_anchor_breaks_equal_distance_by_insertion_order(self):
+        anchors = {
+            "first": QPoint(0, 0),
+            "second": QPoint(10, 0),
+        }
+
+        self.assertEqual(
+            widget.nearest_pin_anchor(QPoint(5, 0), anchors),
+            ("first", QPoint(0, 0)),
+        )
 
 
 def _sound_path(kind: str) -> str:

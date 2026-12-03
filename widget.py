@@ -23,7 +23,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Mapping
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -34,6 +34,8 @@ try:
         QByteArray,
         QEasingCurve,
         QEvent,
+        QPoint,
+        QRect,
         QRectF,
         QSize,
         Qt,
@@ -1615,6 +1617,42 @@ def get_work_area() -> tuple[int, int, int, int]:
         SPI_GETWORKAREA, 0, ctypes.byref(rect), 0
     )
     return rect.left, rect.top, rect.right, rect.bottom
+
+
+def pin_anchors(screen: QRect, size: QSize) -> dict[str, QPoint]:
+    """Return the eight clockwise top-left positions available on ``screen``."""
+    span_x = max(0, screen.width() - size.width())
+    span_y = max(0, screen.height() - size.height())
+    left = screen.left()
+    top = screen.top()
+    right = left + span_x
+    bottom = top + span_y
+    center_x = left + span_x // 2
+    center_y = top + span_y // 2
+    return {
+        "top-left": QPoint(left, top),
+        "top": QPoint(center_x, top),
+        "top-right": QPoint(right, top),
+        "right": QPoint(right, center_y),
+        "bottom-right": QPoint(right, bottom),
+        "bottom": QPoint(center_x, bottom),
+        "bottom-left": QPoint(left, bottom),
+        "left": QPoint(left, center_y),
+    }
+
+
+def nearest_pin_anchor(
+    current_top_left: QPoint,
+    anchors: Mapping[str, QPoint],
+) -> tuple[str, QPoint]:
+    """Return the nearest anchor, preserving mapping insertion order on ties."""
+    return min(
+        anchors.items(),
+        key=lambda item: (
+            (current_top_left.x() - item[1].x()) ** 2
+            + (current_top_left.y() - item[1].y()) ** 2,
+        ),
+    )
 
 
 def _global_position(event: Any) -> tuple[int, int]:
