@@ -712,6 +712,27 @@ class SessionCardTests(QtTestCase):
 class CardClickStabilityTests(QtTestCase):
     """Card clicks navigate; only header targets own window dragging."""
 
+    def test_active_header_gesture_preserves_position_during_resize(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        self.addCleanup(window.close)
+        window.setGeometry(100, 300, window.WIDTH, 200)
+        window.positioned = True
+
+        with (
+            mock.patch.object(
+                widget, "get_work_area", return_value=(0, 0, 1920, 1000)
+            ),
+            mock.patch.object(window, "move") as move,
+        ):
+            window.eventFilter(window.header, self.mouse_press(100, 100))
+            self.assertTrue(window.drag.active)
+            self.assertFalse(window.drag.dragged)
+
+            window._resize_for_cards()
+
+        self.assertEqual(window.y(), 300)
+        move.assert_not_called()
+
     def test_header_double_click_cancels_stale_drag_origin(self) -> None:
         window = widget.AuroraWindow(autostart=False)
         self.addCleanup(window.close)

@@ -2872,12 +2872,12 @@ class AuroraWindow(QWidget):
         )
         old_height = self.height()
         old_top = self.y()
-        dragging = self.drag.dragged
+        gesture_active = self.drag.active or self.drag.dragged
         self.resize(self.WIDTH, height)
         if not self.positioned:
             self.move(right - self.WIDTH - 12, work_bottom - height - 12)
             self.positioned = True
-        elif height != old_height and not dragging:
+        elif height != old_height and not gesture_active:
             new_top = old_top + old_height - height
             new_top = max(work_top, min(new_top, work_bottom - height))
             self.move(self.x(), new_top)
