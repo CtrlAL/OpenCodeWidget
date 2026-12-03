@@ -3312,11 +3312,15 @@ class AuroraWindow(QWidget):
             return None
         center = self.frameGeometry().center()
         if self._pinned_screen in screens:
-            geometry = self._pinned_screen.availableGeometry()
-            if geometry.contains(center):
+            geometry = self._pinned_screen.geometry()
+            on_boundary = (
+                geometry.left() <= center.x() <= geometry.left() + geometry.width()
+                and geometry.top() <= center.y() <= geometry.top() + geometry.height()
+            )
+            if geometry.contains(center) or on_boundary:
                 return self._pinned_screen
         for screen in screens:
-            if screen.availableGeometry().contains(center):
+            if screen.geometry().contains(center):
                 return screen
         primary = QGuiApplication.primaryScreen()
         if primary in screens:

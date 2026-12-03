@@ -157,12 +157,20 @@ class PinTests(QtTestCase):
     class FakeScreen(QObject):
         availableGeometryChanged = Signal(QRect)
 
-        def __init__(self, geometry: QRect) -> None:
+        def __init__(
+            self, geometry: QRect, available_geometry: QRect | None = None
+        ) -> None:
             super().__init__()
-            self.geometry = QRect(geometry)
+            self.full_geometry = QRect(geometry)
+            self.available_geometry = QRect(
+                available_geometry if available_geometry is not None else geometry
+            )
+
+        def geometry(self) -> QRect:
+            return QRect(self.full_geometry)
 
         def availableGeometry(self) -> QRect:
-            return QRect(self.geometry)
+            return QRect(self.available_geometry)
 
     def make_window(self) -> widget.AuroraWindow:
         window = widget.AuroraWindow(autostart=False)
@@ -275,8 +283,8 @@ class PinTests(QtTestCase):
             mock.patch.object(widget.QGuiApplication, "screens", return_value=[screen]),
             mock.patch.object(window, "move") as move,
         ):
-            screen.geometry = QRect(0, 0, 1600, 900)
-            screen.availableGeometryChanged.emit(screen.geometry)
+            screen.available_geometry = QRect(0, 0, 1600, 900)
+            screen.availableGeometryChanged.emit(screen.available_geometry)
 
         move.assert_called_once()
 
@@ -313,7 +321,7 @@ class PinTests(QtTestCase):
             window._on_screen_added(screen)
 
             with mock.patch.object(window, "_resnap_pinned_window") as resnap:
-                screen.availableGeometryChanged.emit(screen.geometry)
+                screen.availableGeometryChanged.emit(screen.available_geometry)
 
         resnap.assert_called_once_with()
 
@@ -324,9 +332,58 @@ class PinTests(QtTestCase):
         window.close()
 
         with mock.patch.object(window, "move") as move:
-            screen.availableGeometryChanged.emit(screen.geometry)
+            screen.availableGeometryChanged.emit(screen.available_geometry)
 
         move.assert_not_called()
+
+    def test_monitor_selection_uses_full_geometry_beyond_available_area(self):
+        window = self.make_window()
+        screen = self.FakeScreen(
+            QRect(0, 0, 1000, 1000),
+            QRect(0, 0, 1000, 800),
+        )
+        other = self.FakeScreen(QRect(1000, 0, 1000, 1000))
+
+        with (
+            mock.patch.object(
+                widget.QGuiApplication, "screens", return_value=[other, screen]
+            ),
+            mock.patch.object(
+                window, "frameGeometry", return_value=QRect(100, 850, 390, 100)
+            ),
+        ):
+            self.assertIs(window._screen_for_window_center(), screen)
+
+    def test_boundary_prefers_connected_pinned_screen(self):
+        window = self.make_window()
+        left = self.FakeScreen(
+            QRect(0, 0, 1000, 1000),
+            QRect(0, 0, 1000, 800),
+        )
+        right = self.FakeScreen(QRect(1000, 0, 1000, 1000))
+        window._pinned_screen = left
+
+        with (
+            mock.patch.object(
+                widget.QGuiApplication, "screens", return_value=[left, right]
+            ),
+            mock.patch.object(
+                window, "frameGeometry", return_value=QRect(806, 800, 390, 206)
+            ),
+        ):
+            self.assertIs(window._screen_for_window_center(), left)
+
+    def test_disconnected_pinned_screen_uses_deterministic_connected_fallback(self):
+        window = self.make_window()
+        disconnected = self.FakeScreen(QRect(0, 0, 1000, 1000))
+        connected = self.FakeScreen(QRect(1000, 0, 1000, 1000))
+        window._pinned_screen = disconnected
+        window.setGeometry(1200, 300, 390, 206)
+
+        with mock.patch.object(
+            widget.QGuiApplication, "screens", return_value=[connected]
+        ):
+            self.assertIs(window._screen_for_window_center(), connected)
 
 
 class SvgAssetTests(QtTestCase):
