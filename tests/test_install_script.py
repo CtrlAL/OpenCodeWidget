@@ -348,6 +348,58 @@ class LauncherTests(unittest.TestCase):
 
 
 class DocumentationTests(unittest.TestCase):
+    def test_readme_documents_the_complete_pin_contract(self) -> None:
+        text = " ".join(read(README).lower().split())
+        requirements = {
+            "eight anchors": r"(?:pin|закреп)[^.]{0,180}(?:8|восьм)[^.]{0,100}(?:anchor|опорн)",
+            "four corners and four sides": (
+                r"(?:4|четыр)[^.]{0,80}(?:угл|corner)[^.]{0,100}"
+                r"(?:4|четыр)[^.]{0,80}(?:сторон|side)"
+            ),
+            "screen containing window center": (
+                r"(?:монитор|экран)[^.]{0,100}(?:центр|center)[^.]{0,80}"
+                r"(?:окн|window)"
+            ),
+            "available work area and taskbar": (
+                r"(?:рабоч[^.]{0,20}област|available work area)[^.]{0,140}"
+                r"(?:панел[^.]{0,20}задач|taskbar)"
+            ),
+            "negative secondary-monitor coordinates": (
+                r"(?:отрицательн|negative)[^.]{0,120}"
+                r"(?:монитор|координат|coordinate|secondary)"
+            ),
+            "display and work-area changes": (
+                r"(?:изменен|изменени|change)[^.]{0,120}"
+                r"(?:экран|монитор|рабоч[^.]{0,20}област|display)"
+            ),
+            "repeat click unpins": (
+                r"(?:повторн|second|again)[^.]{0,100}"
+                r"(?:снима|unpin|откреп)"
+            ),
+            "manual drag does not unpin": (
+                r"(?:ручн|manual)[^.]{0,100}(?:перетаск|drag)[^.]{0,100}"
+                r"(?:не снима|не отключ|does not unpin)"
+            ),
+            "no plugin session or terminal behavior changes": (
+                r"(?:плагин|plugin)[^.]{0,100}(?:сесс|session)[^.]{0,100}"
+                r"(?:терминал|terminal)[^.]{0,100}"
+                r"(?:не измен|не меня|не влияет|unchanged|no change)"
+            ),
+        }
+        for name, pattern in requirements.items():
+            with self.subTest(name=name):
+                self.assertRegex(text, pattern)
+
+        stale_claims = (
+            r"(?:pin|закреп)[^.]{0,100}"
+            r"(?:только|only)[^.]{0,60}(?:left|right|лев|прав)",
+            r"(?:pin|закреп)[^.]{0,100}"
+            r"(?:только|only)[^.]{0,60}(?:primary|основн)",
+        )
+        for pattern in stale_claims:
+            with self.subTest(stale_claim=pattern):
+                self.assertNotRegex(text, pattern)
+
     def test_readme_documents_install_and_uninstall(self) -> None:
         source = read(README)
         self.assertIn("Install-Widget.ps1", source)
