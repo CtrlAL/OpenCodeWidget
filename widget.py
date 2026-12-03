@@ -2245,7 +2245,7 @@ class AuroraWindow(QWidget):
         self._pinned_screen: Any = None
         self._screen_connections: list[tuple[Any, Callable[..., Any]]] = []
         self._screen_geometry_connections: dict[
-            int, tuple[Any, Any, Callable[..., Any]]
+            int, tuple[Any, list[tuple[Any, Callable[..., Any]]]]
         ] = {}
         self._closing = False
         self.connection_message = "Discovering OpenCode…"
@@ -2929,6 +2929,24 @@ class AuroraWindow(QWidget):
         self.status_label.setVisible(bool(message))
         self.status_label.setText(message)
 
+    def _resize_work_area(self) -> tuple[int, int, int, int]:
+        if self.pinned:
+            screens = list(QGuiApplication.screens())
+            screen = (
+                self._pinned_screen
+                if self._pinned_screen in screens
+                else self._screen_for_window_center()
+            )
+            if screen is not None:
+                geometry = screen.availableGeometry()
+                return (
+                    geometry.left(),
+                    geometry.top(),
+                    geometry.right() + 1,
+                    geometry.bottom() + 1,
+                )
+        return get_work_area()
+
     def _resize_for_cards(self, message: str = "") -> None:
         # ``message`` is retained for callers that predate the header transient;
         # status text never changes height while cards are visible.
@@ -2938,7 +2956,7 @@ class AuroraWindow(QWidget):
             if key in self.cards
         ]
         height = self.HEADER_HEIGHT + sum(heights) + 2
-        _left, work_top, right, work_bottom = get_work_area()
+        _left, work_top, right, work_bottom = self._resize_work_area()
         height = max(
             self.HEADER_HEIGHT + 16, min(height, work_bottom - work_top - 16)
         )
@@ -3271,25 +3289,37 @@ class AuroraWindow(QWidget):
         key = id(screen)
         if key in self._screen_geometry_connections:
             return
-        signal = getattr(screen, "availableGeometryChanged", None)
-        if signal is None:
+        signals = []
+        for signal_name in ("geometryChanged", "availableGeometryChanged"):
+            signal = getattr(screen, signal_name, None)
+            if signal is not None and all(
+                existing is not signal for existing in signals
+            ):
+                signals.append(signal)
+        if not signals:
             return
-        callback = lambda *_args: self._on_screen_geometry_changed(screen)
-        self._connect_screen_signal(signal, callback)
-        self._screen_geometry_connections[key] = (screen, signal, callback)
+        connections = []
+        for signal in signals:
+            callback = lambda *_args, screen=screen: self._on_screen_geometry_changed(
+                screen
+            )
+            self._connect_screen_signal(signal, callback)
+            connections.append((signal, callback))
+        self._screen_geometry_connections[key] = (screen, connections)
 
     def _disconnect_screen_geometry_signal(self, screen: Any) -> None:
         connection = self._screen_geometry_connections.pop(id(screen), None)
         if connection is None:
             return
-        _screen, signal, callback = connection
-        try:
-            signal.disconnect(callback)
-        except (RuntimeError, TypeError):
-            pass
-        self._screen_connections = [
-            item for item in self._screen_connections if item != (signal, callback)
-        ]
+        _screen, signals = connection
+        for signal, callback in signals:
+            try:
+                signal.disconnect(callback)
+            except (RuntimeError, TypeError):
+                pass
+            self._screen_connections = [
+                item for item in self._screen_connections if item != (signal, callback)
+            ]
 
     def _on_screen_geometry_changed(self, screen: Any) -> None:
         if self._closing or screen not in QGuiApplication.screens():
