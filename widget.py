@@ -23,7 +23,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Mapping
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -34,13 +34,22 @@ try:
         QByteArray,
         QEasingCurve,
         QEvent,
+        QPoint,
+        QRect,
         QRectF,
         QSize,
         Qt,
         QTimer,
         QVariantAnimation,
     )
-    from PySide6.QtGui import QBrush, QColor, QCursor, QPainter, QPen
+    from PySide6.QtGui import (
+        QBrush,
+        QColor,
+        QCursor,
+        QGuiApplication,
+        QPainter,
+        QPen,
+    )
     from PySide6.QtSvg import QSvgRenderer
     from PySide6.QtWidgets import (
         QApplication,
@@ -1617,6 +1626,42 @@ def get_work_area() -> tuple[int, int, int, int]:
     return rect.left, rect.top, rect.right, rect.bottom
 
 
+def pin_anchors(screen: QRect, size: QSize) -> dict[str, QPoint]:
+    """Return the eight clockwise top-left positions available on ``screen``."""
+    span_x = max(0, screen.width() - size.width())
+    span_y = max(0, screen.height() - size.height())
+    left = screen.left()
+    top = screen.top()
+    right = left + span_x
+    bottom = top + span_y
+    center_x = left + span_x // 2
+    center_y = top + span_y // 2
+    return {
+        "top-left": QPoint(left, top),
+        "top": QPoint(center_x, top),
+        "top-right": QPoint(right, top),
+        "right": QPoint(right, center_y),
+        "bottom-right": QPoint(right, bottom),
+        "bottom": QPoint(center_x, bottom),
+        "bottom-left": QPoint(left, bottom),
+        "left": QPoint(left, center_y),
+    }
+
+
+def nearest_pin_anchor(
+    current_top_left: QPoint,
+    anchors: Mapping[str, QPoint],
+) -> tuple[str, QPoint]:
+    """Return the nearest anchor, preserving mapping insertion order on ties."""
+    return min(
+        anchors.items(),
+        key=lambda item: (
+            (current_top_left.x() - item[1].x()) ** 2
+            + (current_top_left.y() - item[1].y()) ** 2,
+        ),
+    )
+
+
 def _global_position(event: Any) -> tuple[int, int]:
     """Read a mouse event's screen position across Qt minor versions."""
     position = (
@@ -2191,8 +2236,18 @@ class AuroraWindow(QWidget):
             lambda: self.muted,
         )
         self.drag = DragTracker()
+        # Set only after a real threshold-crossing drag move.  A released
+        # manual position must not be mistaken for an unpositioned window.
+        self.user_positioned = False
         self.hover_key: tuple[str, str] | None = None
         self.positioned = False
+        self.pinned = False
+        self._pinned_screen: Any = None
+        self._screen_connections: list[tuple[Any, Callable[..., Any]]] = []
+        self._screen_geometry_connections: dict[
+            int, tuple[Any, list[tuple[Any, Callable[..., Any]]]]
+        ] = {}
+        self._closing = False
         self.connection_message = "Discovering OpenCode…"
         self.connection_sticky: dict[str, str] = {}
         self.cards: dict[tuple[str, str], SessionCard] = {}
@@ -2203,6 +2258,7 @@ class AuroraWindow(QWidget):
         self.button_targets: dict[QWidget, Any] = {}
         self._pressed_card_target: CardTarget | None = None
         self._build_ui()
+        self._connect_screen_signals()
 
         self.drain_timer = QTimer(self)
         self.drain_timer.setInterval(80)
@@ -2241,9 +2297,12 @@ class AuroraWindow(QWidget):
         header_layout.addWidget(self.title_label)
         header_layout.addStretch(1)
         self.mute_icon = SvgIcon("volume-2", AURORA_MUTED, 16, self.header)
+        self.pin_icon = SvgIcon("pin", AURORA_MUTED, 16, self.header)
         self.close_icon = SvgIcon("x", AURORA_MUTED, 16, self.header)
         self.mute_button = self._header_button(self.mute_icon)
+        self.pin_button = self._header_button(self.pin_icon)
         self.close_button = self._header_button(self.close_icon)
+        header_layout.addWidget(self.pin_button)
         header_layout.addWidget(self.mute_button)
         header_layout.addWidget(self.close_button)
         root.addWidget(self.header)
@@ -2265,6 +2324,7 @@ class AuroraWindow(QWidget):
         for widget in (self.header, self.title_label, self.logo_icon):
             self.register_drag_target(widget, None)
         self.button_targets[self.mute_button] = self.toggle_mute
+        self.button_targets[self.pin_button] = self.toggle_pin
         self.button_targets[self.close_button] = self.close
 
     def _header_button(self, icon: SvgIcon) -> QFrame:
@@ -2402,6 +2462,7 @@ class AuroraWindow(QWidget):
                 x, y = _global_position(event)
                 if self.drag.move(x, y):
                     left, top = self.drag.window_position(x, y)
+                    self.user_positioned = True
                     self.move(left, top)
                 return True
             if kind in (QEvent.MouseButtonRelease, QEvent.Leave):
@@ -2868,6 +2929,24 @@ class AuroraWindow(QWidget):
         self.status_label.setVisible(bool(message))
         self.status_label.setText(message)
 
+    def _resize_work_area(self) -> tuple[int, int, int, int]:
+        if self.pinned:
+            screens = list(QGuiApplication.screens())
+            screen = (
+                self._pinned_screen
+                if self._pinned_screen in screens
+                else self._screen_for_window_center()
+            )
+            if screen is not None:
+                geometry = screen.availableGeometry()
+                return (
+                    geometry.left(),
+                    geometry.top(),
+                    geometry.right() + 1,
+                    geometry.bottom() + 1,
+                )
+        return get_work_area()
+
     def _resize_for_cards(self, message: str = "") -> None:
         # ``message`` is retained for callers that predate the header transient;
         # status text never changes height while cards are visible.
@@ -2877,7 +2956,7 @@ class AuroraWindow(QWidget):
             if key in self.cards
         ]
         height = self.HEADER_HEIGHT + sum(heights) + 2
-        _left, work_top, right, work_bottom = get_work_area()
+        _left, work_top, right, work_bottom = self._resize_work_area()
         height = max(
             self.HEADER_HEIGHT + 16, min(height, work_bottom - work_top - 16)
         )
@@ -2888,10 +2967,18 @@ class AuroraWindow(QWidget):
         if not self.positioned:
             self.move(right - self.WIDTH - 12, work_bottom - height - 12)
             self.positioned = True
-        elif height != old_height and not gesture_active:
-            new_top = old_top + old_height - height
-            new_top = max(work_top, min(new_top, work_bottom - height))
-            self.move(self.x(), new_top)
+        elif gesture_active:
+            return
+        elif height != old_height and self.pinned:
+            self._snap_to_nearest_anchor()
+        elif height != old_height:
+            if self.user_positioned:
+                new_top = max(work_top, min(old_top, work_bottom - height))
+            else:
+                new_top = old_top + old_height - height
+                new_top = max(work_top, min(new_top, work_bottom - height))
+            if new_top != old_top:
+                self.move(self.x(), new_top)
 
     def _hover(self, key: tuple[str, str]) -> None:
         if self.hover_key == key:
@@ -3185,11 +3272,129 @@ class AuroraWindow(QWidget):
         self.transient_message = ""
         self._render()
 
+    def _connect_screen_signals(self) -> None:
+        app = QGuiApplication.instance()
+        if app is None:
+            return
+        self._connect_screen_signal(app.screenAdded, self._on_screen_added)
+        self._connect_screen_signal(app.screenRemoved, self._on_screen_removed)
+        for screen in app.screens():
+            self._connect_screen_geometry_signal(screen)
+
+    def _connect_screen_signal(self, signal: Any, callback: Callable[..., Any]) -> None:
+        signal.connect(callback)
+        self._screen_connections.append((signal, callback))
+
+    def _connect_screen_geometry_signal(self, screen: Any) -> None:
+        key = id(screen)
+        if key in self._screen_geometry_connections:
+            return
+        signals = []
+        for signal_name in ("geometryChanged", "availableGeometryChanged"):
+            signal = getattr(screen, signal_name, None)
+            if signal is not None and all(
+                existing is not signal for existing in signals
+            ):
+                signals.append(signal)
+        if not signals:
+            return
+        connections = []
+        for signal in signals:
+            callback = lambda *_args, screen=screen: self._on_screen_geometry_changed(
+                screen
+            )
+            self._connect_screen_signal(signal, callback)
+            connections.append((signal, callback))
+        self._screen_geometry_connections[key] = (screen, connections)
+
+    def _disconnect_screen_geometry_signal(self, screen: Any) -> None:
+        connection = self._screen_geometry_connections.pop(id(screen), None)
+        if connection is None:
+            return
+        _screen, signals = connection
+        for signal, callback in signals:
+            try:
+                signal.disconnect(callback)
+            except (RuntimeError, TypeError):
+                pass
+            self._screen_connections = [
+                item for item in self._screen_connections if item != (signal, callback)
+            ]
+
+    def _on_screen_geometry_changed(self, screen: Any) -> None:
+        if self._closing or screen not in QGuiApplication.screens():
+            return
+        self._resnap_pinned_window()
+
+    def _on_screen_added(self, screen: Any) -> None:
+        self._connect_screen_geometry_signal(screen)
+        self._resnap_pinned_window()
+
+    def _on_screen_removed(self, screen: Any) -> None:
+        self._disconnect_screen_geometry_signal(screen)
+        if self._pinned_screen is screen:
+            self._pinned_screen = None
+        self._resnap_pinned_window()
+
+    def _screen_for_window_center(self) -> Any:
+        screens = list(QGuiApplication.screens())
+        if not screens:
+            return None
+        center = self.frameGeometry().center()
+        if self._pinned_screen in screens:
+            geometry = self._pinned_screen.geometry()
+            on_boundary = (
+                geometry.left() <= center.x() <= geometry.left() + geometry.width()
+                and geometry.top() <= center.y() <= geometry.top() + geometry.height()
+            )
+            if geometry.contains(center) or on_boundary:
+                return self._pinned_screen
+        for screen in screens:
+            if screen.geometry().contains(center):
+                return screen
+        primary = QGuiApplication.primaryScreen()
+        if primary in screens:
+            return primary
+        return screens[0]
+
+    def _snap_to_nearest_anchor(self) -> None:
+        if self._closing or self.drag.active or self.drag.dragged:
+            return
+        screen = self._screen_for_window_center()
+        if screen is None:
+            return
+        anchors = pin_anchors(screen.availableGeometry(), self.size())
+        _name, point = nearest_pin_anchor(QPoint(self.x(), self.y()), anchors)
+        self._pinned_screen = screen
+        self.move(point)
+
+    def _resnap_pinned_window(self) -> None:
+        if self._closing or not self.pinned or self.drag.active or self.drag.dragged:
+            return
+        self._snap_to_nearest_anchor()
+
+    def _update_pin_icon(self) -> None:
+        self.pin_icon.set_color(AURORA_VIOLET if self.pinned else AURORA_MUTED)
+
+    def toggle_pin(self) -> None:
+        self.pinned = not self.pinned
+        self._update_pin_icon()
+        if self.pinned and not self.drag.active and not self.drag.dragged:
+            self._snap_to_nearest_anchor()
+
     def toggle_mute(self) -> None:
         self.muted = not self.muted
         self.mute_icon.set_icon("volume-x" if self.muted else "volume-2")
 
     def close(self) -> None:  # type: ignore[override]
+        self._closing = True
+        for signal, callback in self._screen_connections:
+            try:
+                signal.disconnect(callback)
+            except (RuntimeError, TypeError):
+                pass
+        self._screen_connections.clear()
+        self._screen_geometry_connections.clear()
         self.stop_event.set()
         self._pending_notification_intents.clear()
         self._notification_flush_scheduled = False

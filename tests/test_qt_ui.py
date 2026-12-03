@@ -22,7 +22,10 @@ from PySide6.QtCore import (  # noqa: E402
     QEvent,
     QPointF,
     QPoint,
+    QObject,
+    QRect,
     QSize,
+    Signal,
     Qt,
 )
 from PySide6.QtGui import QCursor, QImage, QMouseEvent  # noqa: E402
@@ -45,6 +48,7 @@ EXPECTED_ICONS = (
     "triangle-alert",
     "terminal",
     "question-mark",
+    "pin",
 )
 
 
@@ -147,6 +151,306 @@ class QtTestCase(unittest.TestCase):
             Qt.NoButton,
             Qt.NoModifier,
         )
+
+
+class PinTests(QtTestCase):
+    class FakeScreen(QObject):
+        geometryChanged = Signal(QRect)
+        availableGeometryChanged = Signal(QRect)
+
+        def __init__(
+            self, geometry: QRect, available_geometry: QRect | None = None
+        ) -> None:
+            super().__init__()
+            self.full_geometry = QRect(geometry)
+            self.available_geometry = QRect(
+                available_geometry if available_geometry is not None else geometry
+            )
+
+        def geometry(self) -> QRect:
+            return QRect(self.full_geometry)
+
+        def availableGeometry(self) -> QRect:
+            return QRect(self.available_geometry)
+
+    def make_window(self) -> widget.AuroraWindow:
+        window = widget.AuroraWindow(autostart=False)
+        self.addCleanup(window.close)
+        window.setGeometry(700, 300, 390, 206)
+        window.positioned = True
+        return window
+
+    def test_pin_button_is_local_control_and_starts_unpinned(self):
+        window = self.make_window()
+
+        self.assertFalse(window.pinned)
+        self.assertIn(window.pin_button, window.button_targets)
+        self.assertNotIn(window.pin_button, window.drag_targets)
+
+    def test_pin_click_snaps_to_nearest_anchor(self):
+        window = self.make_window()
+        screen = self.FakeScreen(QRect(0, 0, 1920, 1080))
+
+        with (
+            mock.patch.object(widget.QGuiApplication, "screens", return_value=[screen]),
+            mock.patch.object(window, "move") as move,
+        ):
+            window.toggle_pin()
+
+        self.assertTrue(window.pinned)
+        self.assertEqual(move.call_count, 1)
+        self.assertEqual(move.call_args.args, (QPoint(765, 0),))
+
+    def test_second_pin_click_unpins_without_moving(self):
+        window = self.make_window()
+        screen = self.FakeScreen(QRect(0, 0, 1920, 1080))
+
+        with (
+            mock.patch.object(widget.QGuiApplication, "screens", return_value=[screen]),
+            mock.patch.object(window, "move") as move,
+        ):
+            window.toggle_pin()
+            move.reset_mock()
+            window.toggle_pin()
+
+        self.assertFalse(window.pinned)
+        move.assert_not_called()
+
+    def test_pin_button_release_does_not_focus_or_start_drag(self):
+        window = self.make_window()
+        screen = self.FakeScreen(QRect(0, 0, 1920, 1080))
+
+        with (
+            mock.patch.object(widget.QGuiApplication, "screens", return_value=[screen]),
+            mock.patch.object(window, "focus_session") as focus,
+        ):
+            window.eventFilter(window.pin_button, self.mouse_release())
+
+        self.assertTrue(window.pinned)
+        self.assertFalse(window.drag.active)
+        focus.assert_not_called()
+
+    def test_active_drag_blocks_geometry_resnap(self):
+        window = self.make_window()
+        window.pinned = True
+        window.drag.active = True
+
+        with mock.patch.object(window, "_snap_to_nearest_anchor") as snap:
+            window._resnap_pinned_window()
+
+        snap.assert_not_called()
+
+    def test_pinned_window_resnaps_when_screen_geometry_changes(self):
+        window = self.make_window()
+        screen = self.FakeScreen(QRect(0, 0, 1920, 1080))
+        window.pinned = True
+        window._pinned_screen = screen
+
+        with (
+            mock.patch.object(widget.QGuiApplication, "screens", return_value=[screen]),
+            mock.patch.object(window, "_snap_to_nearest_anchor") as snap,
+        ):
+            window._resnap_pinned_window()
+
+        snap.assert_called_once_with()
+
+    def test_screen_removal_falls_back_to_screen_containing_center(self):
+        window = self.make_window()
+        old_screen = self.FakeScreen(QRect(0, 0, 800, 600))
+        new_screen = self.FakeScreen(QRect(800, 0, 1120, 1080))
+        window.pinned = True
+        window._pinned_screen = old_screen
+        window.setGeometry(900, 300, 390, 206)
+
+        with (
+            mock.patch.object(
+                widget.QGuiApplication, "screens", return_value=[new_screen]
+            ),
+            mock.patch.object(window, "move") as move,
+        ):
+            window._on_screen_removed(old_screen)
+
+        self.assertIs(window._pinned_screen, new_screen)
+        move.assert_called_once()
+
+    def test_geometry_signal_resnaps_pinned_window(self):
+        window = self.make_window()
+        screen = self.FakeScreen(QRect(0, 0, 1920, 1080))
+        window.pinned = True
+        window._pinned_screen = screen
+        window._connect_screen_geometry_signal(screen)
+
+        with (
+            mock.patch.object(widget.QGuiApplication, "screens", return_value=[screen]),
+            mock.patch.object(window, "move") as move,
+        ):
+            screen.available_geometry = QRect(0, 0, 1600, 900)
+            screen.availableGeometryChanged.emit(screen.available_geometry)
+
+        move.assert_called_once()
+
+    def test_both_screen_geometry_signals_resnap_pinned_window(self):
+        window = self.make_window()
+        screen = self.FakeScreen(QRect(0, 0, 1920, 1080))
+        window.pinned = True
+        window._pinned_screen = screen
+        window._connect_screen_geometry_signal(screen)
+
+        with (
+            mock.patch.object(widget.QGuiApplication, "screens", return_value=[screen]),
+            mock.patch.object(window, "move") as move,
+        ):
+            screen.geometryChanged.emit(screen.geometry())
+            self.assertEqual(move.call_count, 1)
+            screen.availableGeometryChanged.emit(screen.available_geometry)
+
+        self.assertEqual(move.call_count, 2)
+
+    def test_removed_screen_uses_primary_fallback(self):
+        window = self.make_window()
+        old_screen = self.FakeScreen(QRect(0, 0, 800, 600))
+        primary = self.FakeScreen(QRect(1600, 0, 800, 900))
+        window.pinned = True
+        window._pinned_screen = old_screen
+        window.setGeometry(900, 300, 390, 206)
+
+        with (
+            mock.patch.object(
+                widget.QGuiApplication, "screens", return_value=[primary]
+            ),
+            mock.patch.object(
+                widget.QGuiApplication, "primaryScreen", return_value=primary
+            ),
+            mock.patch.object(window, "move") as move,
+        ):
+            window._on_screen_removed(old_screen)
+
+        self.assertIs(window._pinned_screen, primary)
+        move.assert_called_once()
+
+    def test_readding_same_screen_does_not_duplicate_geometry_callback(self):
+        window = self.make_window()
+        screen = self.FakeScreen(QRect(0, 0, 1920, 1080))
+
+        with mock.patch.object(
+            widget.QGuiApplication, "screens", return_value=[screen]
+        ):
+            window._on_screen_added(screen)
+            window._on_screen_added(screen)
+
+            with mock.patch.object(window, "_resnap_pinned_window") as resnap:
+                screen.availableGeometryChanged.emit(screen.available_geometry)
+
+        resnap.assert_called_once_with()
+
+    def test_readding_screen_does_not_duplicate_either_geometry_callback(self):
+        window = self.make_window()
+        screen = self.FakeScreen(QRect(0, 0, 1920, 1080))
+
+        with mock.patch.object(
+            widget.QGuiApplication, "screens", return_value=[screen]
+        ):
+            window._on_screen_added(screen)
+            window._on_screen_added(screen)
+
+            with mock.patch.object(window, "_resnap_pinned_window") as resnap:
+                screen.geometryChanged.emit(screen.geometry())
+                screen.availableGeometryChanged.emit(screen.available_geometry)
+
+        self.assertEqual(resnap.call_count, 2)
+
+    def test_close_disconnects_screen_callbacks_and_stale_emit_is_safe(self):
+        window = self.make_window()
+        screen = self.FakeScreen(QRect(0, 0, 1920, 1080))
+        window._connect_screen_geometry_signal(screen)
+        window.close()
+
+        with mock.patch.object(window, "move") as move:
+            screen.availableGeometryChanged.emit(screen.available_geometry)
+
+        move.assert_not_called()
+
+    def test_close_disconnects_both_geometry_signals(self):
+        window = self.make_window()
+        screen = self.FakeScreen(QRect(0, 0, 1920, 1080))
+        window._connect_screen_geometry_signal(screen)
+        window.close()
+
+        with mock.patch.object(window, "move") as move:
+            screen.geometryChanged.emit(screen.geometry())
+            screen.availableGeometryChanged.emit(screen.available_geometry)
+
+        move.assert_not_called()
+
+    def test_pinned_resize_cap_uses_secondary_screen_available_geometry(self):
+        window = self.make_window()
+        screen = self.FakeScreen(
+            QRect(1000, 0, 1000, 1000),
+            QRect(1000, 0, 1000, 300),
+        )
+        window.pinned = True
+        window._pinned_screen = screen
+        key = ("server", "session")
+        window.cards[key] = mock.Mock(height=lambda: 1000)
+        window.card_order = (key,)
+
+        with mock.patch.object(
+            widget, "get_work_area", return_value=(0, 0, 1920, 2000)
+        ), mock.patch.object(
+            widget.QGuiApplication, "screens", return_value=[screen]
+        ), mock.patch.object(window, "resize") as resize:
+            window._resize_for_cards()
+
+        self.assertEqual(resize.call_args.args, (window.WIDTH, 284))
+
+    def test_monitor_selection_uses_full_geometry_beyond_available_area(self):
+        window = self.make_window()
+        screen = self.FakeScreen(
+            QRect(0, 0, 1000, 1000),
+            QRect(0, 0, 1000, 800),
+        )
+        other = self.FakeScreen(QRect(1000, 0, 1000, 1000))
+
+        with (
+            mock.patch.object(
+                widget.QGuiApplication, "screens", return_value=[other, screen]
+            ),
+            mock.patch.object(
+                window, "frameGeometry", return_value=QRect(100, 850, 390, 100)
+            ),
+        ):
+            self.assertIs(window._screen_for_window_center(), screen)
+
+    def test_boundary_prefers_connected_pinned_screen(self):
+        window = self.make_window()
+        left = self.FakeScreen(
+            QRect(0, 0, 1000, 1000),
+            QRect(0, 0, 1000, 800),
+        )
+        right = self.FakeScreen(QRect(1000, 0, 1000, 1000))
+        window._pinned_screen = left
+
+        with (
+            mock.patch.object(
+                widget.QGuiApplication, "screens", return_value=[left, right]
+            ),
+            mock.patch.object(
+                window, "frameGeometry", return_value=QRect(806, 800, 390, 206)
+            ),
+        ):
+            self.assertIs(window._screen_for_window_center(), left)
+
+    def test_disconnected_pinned_screen_uses_deterministic_connected_fallback(self):
+        window = self.make_window()
+        disconnected = self.FakeScreen(QRect(0, 0, 1000, 1000))
+        connected = self.FakeScreen(QRect(1000, 0, 1000, 1000))
+        window._pinned_screen = disconnected
+        window.setGeometry(1200, 300, 390, 206)
+
+        with mock.patch.object(
+            widget.QGuiApplication, "screens", return_value=[connected]
+        ):
+            self.assertIs(window._screen_for_window_center(), connected)
 
 
 class SvgAssetTests(QtTestCase):
@@ -744,6 +1048,37 @@ class CardClickStabilityTests(QtTestCase):
 
         self.assertEqual(window.y(), 300)
         move.assert_not_called()
+
+    def test_released_native_drag_preserves_manual_position_on_resize(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        self.addCleanup(window.close)
+        window.setGeometry(100, 100, window.WIDTH, 200)
+        window.positioned = True
+
+        with mock.patch.object(
+            widget, "get_work_area", return_value=(0, 0, 1920, 1000)
+        ):
+            window.eventFilter(window.header, self.mouse_press(100, 100))
+            window.eventFilter(window.header, self.mouse_move(100, 300))
+            self.assertTrue(window.drag.dragged)
+            window.eventFilter(window.header, self.mouse_release())
+            self.assertFalse(window.drag.active)
+            self.assertFalse(window.drag.dragged)
+
+            window._resize_for_cards()
+
+        self.assertEqual(window.y(), 300)
+        self.assertTrue(window.user_positioned)
+
+    def test_press_without_drag_does_not_mark_manual_position(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        self.addCleanup(window.close)
+        window.positioned = True
+
+        window.eventFilter(window.header, self.mouse_press(100, 100))
+        window.eventFilter(window.header, self.mouse_release())
+
+        self.assertFalse(window.user_positioned)
 
     def test_title_leave_to_logo_preserves_drag_during_resize(self) -> None:
         window = widget.AuroraWindow(autostart=False)
@@ -1355,6 +1690,20 @@ class ChevronDropdownTests(QtTestCase):
 
 
 class AuroraWindowTests(QtTestCase):
+    def test_initial_resize_places_unpositioned_window_at_work_area_bottom(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        self.addCleanup(window.close)
+
+        with mock.patch.object(
+            widget, "get_work_area", return_value=(0, 0, 1920, 1000)
+        ):
+            window._resize_for_cards()
+
+        self.assertTrue(window.positioned)
+        self.assertEqual(window.x(), 1920 - window.WIDTH - 12)
+        self.assertEqual(window.y() + window.height(), 1000 - 12)
+        self.assertFalse(window.user_positioned)
+
     def test_window_is_390px_frameless_and_topmost(self) -> None:
         window = widget.AuroraWindow(autostart=False)
         self.assertEqual(window.width(), 390)
