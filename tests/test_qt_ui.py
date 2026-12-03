@@ -22,8 +22,10 @@ from PySide6.QtCore import (  # noqa: E402
     QEvent,
     QPointF,
     QPoint,
+    QObject,
     QRect,
     QSize,
+    Signal,
     Qt,
 )
 from PySide6.QtGui import QCursor, QImage, QMouseEvent  # noqa: E402
@@ -152,8 +154,11 @@ class QtTestCase(unittest.TestCase):
 
 
 class PinTests(QtTestCase):
-    class FakeScreen:
+    class FakeScreen(QObject):
+        availableGeometryChanged = Signal(QRect)
+
         def __init__(self, geometry: QRect) -> None:
+            super().__init__()
             self.geometry = QRect(geometry)
 
         def availableGeometry(self) -> QRect:
@@ -258,6 +263,70 @@ class PinTests(QtTestCase):
 
         self.assertIs(window._pinned_screen, new_screen)
         move.assert_called_once()
+
+    def test_geometry_signal_resnaps_pinned_window(self):
+        window = self.make_window()
+        screen = self.FakeScreen(QRect(0, 0, 1920, 1080))
+        window.pinned = True
+        window._pinned_screen = screen
+        window._connect_screen_geometry_signal(screen)
+
+        with (
+            mock.patch.object(widget.QGuiApplication, "screens", return_value=[screen]),
+            mock.patch.object(window, "move") as move,
+        ):
+            screen.geometry = QRect(0, 0, 1600, 900)
+            screen.availableGeometryChanged.emit(screen.geometry)
+
+        move.assert_called_once()
+
+    def test_removed_screen_uses_primary_fallback(self):
+        window = self.make_window()
+        old_screen = self.FakeScreen(QRect(0, 0, 800, 600))
+        primary = self.FakeScreen(QRect(1600, 0, 800, 900))
+        window.pinned = True
+        window._pinned_screen = old_screen
+        window.setGeometry(900, 300, 390, 206)
+
+        with (
+            mock.patch.object(
+                widget.QGuiApplication, "screens", return_value=[primary]
+            ),
+            mock.patch.object(
+                widget.QGuiApplication, "primaryScreen", return_value=primary
+            ),
+            mock.patch.object(window, "move") as move,
+        ):
+            window._on_screen_removed(old_screen)
+
+        self.assertIs(window._pinned_screen, primary)
+        move.assert_called_once()
+
+    def test_readding_same_screen_does_not_duplicate_geometry_callback(self):
+        window = self.make_window()
+        screen = self.FakeScreen(QRect(0, 0, 1920, 1080))
+
+        with mock.patch.object(
+            widget.QGuiApplication, "screens", return_value=[screen]
+        ):
+            window._on_screen_added(screen)
+            window._on_screen_added(screen)
+
+            with mock.patch.object(window, "_resnap_pinned_window") as resnap:
+                screen.availableGeometryChanged.emit(screen.geometry)
+
+        resnap.assert_called_once_with()
+
+    def test_close_disconnects_screen_callbacks_and_stale_emit_is_safe(self):
+        window = self.make_window()
+        screen = self.FakeScreen(QRect(0, 0, 1920, 1080))
+        window._connect_screen_geometry_signal(screen)
+        window.close()
+
+        with mock.patch.object(window, "move") as move:
+            screen.availableGeometryChanged.emit(screen.geometry)
+
+        move.assert_not_called()
 
 
 class SvgAssetTests(QtTestCase):

@@ -2244,6 +2244,9 @@ class AuroraWindow(QWidget):
         self.pinned = False
         self._pinned_screen: Any = None
         self._screen_connections: list[tuple[Any, Callable[..., Any]]] = []
+        self._screen_geometry_connections: dict[
+            int, tuple[Any, Any, Callable[..., Any]]
+        ] = {}
         self._closing = False
         self.connection_message = "Discovering OpenCode…"
         self.connection_sticky: dict[str, str] = {}
@@ -3265,17 +3268,40 @@ class AuroraWindow(QWidget):
         self._screen_connections.append((signal, callback))
 
     def _connect_screen_geometry_signal(self, screen: Any) -> None:
+        key = id(screen)
+        if key in self._screen_geometry_connections:
+            return
         signal = getattr(screen, "availableGeometryChanged", None)
         if signal is None:
             return
-        callback = lambda *_args: self._resnap_pinned_window()
+        callback = lambda *_args: self._on_screen_geometry_changed(screen)
         self._connect_screen_signal(signal, callback)
+        self._screen_geometry_connections[key] = (screen, signal, callback)
+
+    def _disconnect_screen_geometry_signal(self, screen: Any) -> None:
+        connection = self._screen_geometry_connections.pop(id(screen), None)
+        if connection is None:
+            return
+        _screen, signal, callback = connection
+        try:
+            signal.disconnect(callback)
+        except (RuntimeError, TypeError):
+            pass
+        self._screen_connections = [
+            item for item in self._screen_connections if item != (signal, callback)
+        ]
+
+    def _on_screen_geometry_changed(self, screen: Any) -> None:
+        if self._closing or screen not in QGuiApplication.screens():
+            return
+        self._resnap_pinned_window()
 
     def _on_screen_added(self, screen: Any) -> None:
         self._connect_screen_geometry_signal(screen)
         self._resnap_pinned_window()
 
     def _on_screen_removed(self, screen: Any) -> None:
+        self._disconnect_screen_geometry_signal(screen)
         if self._pinned_screen is screen:
             self._pinned_screen = None
         self._resnap_pinned_window()
@@ -3334,6 +3360,7 @@ class AuroraWindow(QWidget):
             except (RuntimeError, TypeError):
                 pass
         self._screen_connections.clear()
+        self._screen_geometry_connections.clear()
         self.stop_event.set()
         self._pending_notification_intents.clear()
         self._notification_flush_scheduled = False
