@@ -288,5 +288,13 @@ from the historical live evidence above; no new live acceptance was performed.
 - Privacy wording preserved: **pass** — no prompts, responses, tool payloads,
   secrets, environment values, or full paths were added to this record.
 
-Live acceptance of the Task 7 tab lifecycle, notification ordering, click
-latency/process behavior, and drag behavior remains **pending**.
+Reviewed runtime deployment: **pass** — installed `widget.py` hash matched
+the reviewed worktree, required assets were present, installed compilation
+passed, and the widget was restarted without restarting OpenCode services.
+- Live aggregate probe: **pass** — one service and one live TUI registration
+  reported one current route and one open-tab entry. No identifiers were
+  recorded.
+- Manual acceptance of tab lifecycle, notification ordering, click latency/
+  process behavior, and drag behavior remains **pending**; these require
+  observing the live widget/TUI interaction and are not inferred from the
+  aggregate probe.
