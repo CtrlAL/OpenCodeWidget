@@ -455,6 +455,21 @@ class DocumentationTests(unittest.TestCase):
         text = " ".join(read(README).lower().split())
         requirements = {
             "open session ids": r"opensessionids",
+            "every open tab becomes a root card": (
+                r"(?:кажд(?:ая|ая)|валидн(?:ая|ые)|every)[^.\n]{0,80}"
+                r"opensessionids[^.\n]{0,120}"
+                r"(?:корнев|верхнеуровн)[^.\n]{0,60}(?:карточ|card)"
+            ),
+            "non-current open tab is visible": (
+                r"(?:втор(?:ая|ую)|друг(?:ая|ую)|не текущ(?:ая|ую)|"
+                r"second|non-current)[^.\n]{0,100}"
+                r"(?:открыт|видим|карточ|visible)"
+            ),
+            "current session is a route selection, not a list restriction": (
+                r"currentsessionid[^.\n]{0,140}"
+                r"(?:маршрут|выбран|точн)[^.\n]{0,120}"
+                r"(?:не огранич|not restrict|не лимит)"
+            ),
             "tabs disabled fallback": (
                 r"(?:tabs|вкладк)[^.\n]{0,100}"
                 r"(?:disabled|отключ)[^.\n]{0,100}"
@@ -490,6 +505,20 @@ class DocumentationTests(unittest.TestCase):
             r"(?:только текущ(?:ая|ую) сесси|current session only)",
             "README must not describe current-session-only roots",
         )
+        for sentence in re.split(r"[.!?]", text):
+            if (
+                "opensessionids" in sentence
+                and re.search(
+                    r"(?:содержит только|только)[^.\n]{0,50}"
+                    r"currentsessionid|currentsessionid[^.\n]{0,50}только",
+                    sentence,
+                )
+                and not re.search(r"(?:tabs|вкладк)[^.\n]{0,40}(?:отключ|disabled)", sentence)
+            ):
+                self.fail(
+                    "README limits openSessionIDs to currentSessionID outside "
+                    "the tabs-disabled compatibility fallback"
+                )
 
     def test_readme_documents_dropdown_notifications_and_navigation_contract(self) -> None:
         text = " ".join(read(README).lower().split())
