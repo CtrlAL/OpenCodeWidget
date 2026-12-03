@@ -772,9 +772,11 @@ class CardClickStabilityTests(QtTestCase):
     def test_logo_leave_to_blank_header_preserves_drag(self) -> None:
         window = widget.AuroraWindow(autostart=False)
         self.addCleanup(window.close)
+        nested_blank = QWidget(window.header)
+        nested_blank.setObjectName("nested_blank_header_child")
 
         with mock.patch.object(
-            widget.QApplication, "widgetAt", return_value=window.header
+            widget.QApplication, "widgetAt", return_value=nested_blank
         ):
             window.eventFilter(window.logo_icon, self.mouse_press(100, 100))
             window.eventFilter(window.logo_icon, QEvent(QEvent.Leave))
@@ -790,6 +792,28 @@ class CardClickStabilityTests(QtTestCase):
                 window.eventFilter(source, self.mouse_press(100, 100))
                 self._leave_with_cursor_over(window, source, window.mute_button)
                 self.assertFalse(window.drag.active)
+
+    def test_nested_button_icon_leave_cancels_drag(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        self.addCleanup(window.close)
+        self.assertIs(window.mute_icon.parentWidget(), window.mute_button)
+
+        window.eventFilter(window.header, self.mouse_press(100, 100))
+        self._leave_with_cursor_over(window, window.header, window.mute_icon)
+
+        self.assertFalse(window.drag.active)
+
+    def test_nested_card_label_leave_cancels_drag(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        self.addCleanup(window.close)
+        card = widget.SessionCard(window, self.make_row("ses_nested"))
+        self.assertIs(card.name_label.parentWidget(), card.text_frame)
+        self.assertTrue(card.isAncestorOf(card.name_label))
+
+        window.eventFilter(window.header, self.mouse_press(100, 100))
+        self._leave_with_cursor_over(window, window.header, card.name_label)
+
+        self.assertFalse(window.drag.active)
 
     def test_leave_to_button_card_or_outside_cancels_drag(self) -> None:
         window = widget.AuroraWindow(autostart=False)
