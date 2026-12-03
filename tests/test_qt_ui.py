@@ -22,6 +22,7 @@ from PySide6.QtCore import (  # noqa: E402
     QEvent,
     QPointF,
     QPoint,
+    QRect,
     QSize,
     Qt,
 )
@@ -45,6 +46,7 @@ EXPECTED_ICONS = (
     "triangle-alert",
     "terminal",
     "question-mark",
+    "pin",
 )
 
 
@@ -147,6 +149,115 @@ class QtTestCase(unittest.TestCase):
             Qt.NoButton,
             Qt.NoModifier,
         )
+
+
+class PinTests(QtTestCase):
+    class FakeScreen:
+        def __init__(self, geometry: QRect) -> None:
+            self.geometry = QRect(geometry)
+
+        def availableGeometry(self) -> QRect:
+            return QRect(self.geometry)
+
+    def make_window(self) -> widget.AuroraWindow:
+        window = widget.AuroraWindow(autostart=False)
+        self.addCleanup(window.close)
+        window.setGeometry(700, 300, 390, 206)
+        window.positioned = True
+        return window
+
+    def test_pin_button_is_local_control_and_starts_unpinned(self):
+        window = self.make_window()
+
+        self.assertFalse(window.pinned)
+        self.assertIn(window.pin_button, window.button_targets)
+        self.assertNotIn(window.pin_button, window.drag_targets)
+
+    def test_pin_click_snaps_to_nearest_anchor(self):
+        window = self.make_window()
+        screen = self.FakeScreen(QRect(0, 0, 1920, 1080))
+
+        with (
+            mock.patch.object(widget.QGuiApplication, "screens", return_value=[screen]),
+            mock.patch.object(window, "move") as move,
+        ):
+            window.toggle_pin()
+
+        self.assertTrue(window.pinned)
+        self.assertEqual(move.call_count, 1)
+        self.assertEqual(move.call_args.args, (QPoint(765, 0),))
+
+    def test_second_pin_click_unpins_without_moving(self):
+        window = self.make_window()
+        screen = self.FakeScreen(QRect(0, 0, 1920, 1080))
+
+        with (
+            mock.patch.object(widget.QGuiApplication, "screens", return_value=[screen]),
+            mock.patch.object(window, "move") as move,
+        ):
+            window.toggle_pin()
+            move.reset_mock()
+            window.toggle_pin()
+
+        self.assertFalse(window.pinned)
+        move.assert_not_called()
+
+    def test_pin_button_release_does_not_focus_or_start_drag(self):
+        window = self.make_window()
+        screen = self.FakeScreen(QRect(0, 0, 1920, 1080))
+
+        with (
+            mock.patch.object(widget.QGuiApplication, "screens", return_value=[screen]),
+            mock.patch.object(window, "focus_session") as focus,
+        ):
+            window.eventFilter(window.pin_button, self.mouse_release())
+
+        self.assertTrue(window.pinned)
+        self.assertFalse(window.drag.active)
+        focus.assert_not_called()
+
+    def test_active_drag_blocks_geometry_resnap(self):
+        window = self.make_window()
+        window.pinned = True
+        window.drag.active = True
+
+        with mock.patch.object(window, "_snap_to_nearest_anchor") as snap:
+            window._resnap_pinned_window()
+
+        snap.assert_not_called()
+
+    def test_pinned_window_resnaps_when_screen_geometry_changes(self):
+        window = self.make_window()
+        screen = self.FakeScreen(QRect(0, 0, 1920, 1080))
+        window.pinned = True
+        window._pinned_screen = screen
+
+        with (
+            mock.patch.object(widget.QGuiApplication, "screens", return_value=[screen]),
+            mock.patch.object(window, "_snap_to_nearest_anchor") as snap,
+        ):
+            window._resnap_pinned_window()
+
+        snap.assert_called_once_with()
+
+    def test_screen_removal_falls_back_to_screen_containing_center(self):
+        window = self.make_window()
+        old_screen = self.FakeScreen(QRect(0, 0, 800, 600))
+        new_screen = self.FakeScreen(QRect(800, 0, 1120, 1080))
+        window.pinned = True
+        window._pinned_screen = old_screen
+        window.setGeometry(900, 300, 390, 206)
+
+        with (
+            mock.patch.object(
+                widget.QGuiApplication, "screens", return_value=[new_screen]
+            ),
+            mock.patch.object(window, "move") as move,
+        ):
+            window._on_screen_removed(old_screen)
+
+        self.assertIs(window._pinned_screen, new_screen)
+        move.assert_called_once()
 
 
 class SvgAssetTests(QtTestCase):

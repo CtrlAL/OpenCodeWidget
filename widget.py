@@ -42,7 +42,14 @@ try:
         QTimer,
         QVariantAnimation,
     )
-    from PySide6.QtGui import QBrush, QColor, QCursor, QPainter, QPen
+    from PySide6.QtGui import (
+        QBrush,
+        QColor,
+        QCursor,
+        QGuiApplication,
+        QPainter,
+        QPen,
+    )
     from PySide6.QtSvg import QSvgRenderer
     from PySide6.QtWidgets import (
         QApplication,
@@ -2234,6 +2241,10 @@ class AuroraWindow(QWidget):
         self.user_positioned = False
         self.hover_key: tuple[str, str] | None = None
         self.positioned = False
+        self.pinned = False
+        self._pinned_screen: Any = None
+        self._screen_connections: list[tuple[Any, Callable[..., Any]]] = []
+        self._closing = False
         self.connection_message = "Discovering OpenCode…"
         self.connection_sticky: dict[str, str] = {}
         self.cards: dict[tuple[str, str], SessionCard] = {}
@@ -2244,6 +2255,7 @@ class AuroraWindow(QWidget):
         self.button_targets: dict[QWidget, Any] = {}
         self._pressed_card_target: CardTarget | None = None
         self._build_ui()
+        self._connect_screen_signals()
 
         self.drain_timer = QTimer(self)
         self.drain_timer.setInterval(80)
@@ -2282,9 +2294,12 @@ class AuroraWindow(QWidget):
         header_layout.addWidget(self.title_label)
         header_layout.addStretch(1)
         self.mute_icon = SvgIcon("volume-2", AURORA_MUTED, 16, self.header)
+        self.pin_icon = SvgIcon("pin", AURORA_MUTED, 16, self.header)
         self.close_icon = SvgIcon("x", AURORA_MUTED, 16, self.header)
         self.mute_button = self._header_button(self.mute_icon)
+        self.pin_button = self._header_button(self.pin_icon)
         self.close_button = self._header_button(self.close_icon)
+        header_layout.addWidget(self.pin_button)
         header_layout.addWidget(self.mute_button)
         header_layout.addWidget(self.close_button)
         root.addWidget(self.header)
@@ -2306,6 +2321,7 @@ class AuroraWindow(QWidget):
         for widget in (self.header, self.title_label, self.logo_icon):
             self.register_drag_target(widget, None)
         self.button_targets[self.mute_button] = self.toggle_mute
+        self.button_targets[self.pin_button] = self.toggle_pin
         self.button_targets[self.close_button] = self.close
 
     def _header_button(self, icon: SvgIcon) -> QFrame:
@@ -2930,7 +2946,11 @@ class AuroraWindow(QWidget):
         if not self.positioned:
             self.move(right - self.WIDTH - 12, work_bottom - height - 12)
             self.positioned = True
-        elif height != old_height and not gesture_active:
+        elif gesture_active:
+            return
+        elif height != old_height and self.pinned:
+            self._snap_to_nearest_anchor()
+        elif height != old_height:
             if self.user_positioned:
                 new_top = max(work_top, min(old_top, work_bottom - height))
             else:
@@ -3231,11 +3251,89 @@ class AuroraWindow(QWidget):
         self.transient_message = ""
         self._render()
 
+    def _connect_screen_signals(self) -> None:
+        app = QGuiApplication.instance()
+        if app is None:
+            return
+        self._connect_screen_signal(app.screenAdded, self._on_screen_added)
+        self._connect_screen_signal(app.screenRemoved, self._on_screen_removed)
+        for screen in app.screens():
+            self._connect_screen_geometry_signal(screen)
+
+    def _connect_screen_signal(self, signal: Any, callback: Callable[..., Any]) -> None:
+        signal.connect(callback)
+        self._screen_connections.append((signal, callback))
+
+    def _connect_screen_geometry_signal(self, screen: Any) -> None:
+        signal = getattr(screen, "availableGeometryChanged", None)
+        if signal is None:
+            return
+        callback = lambda *_args: self._resnap_pinned_window()
+        self._connect_screen_signal(signal, callback)
+
+    def _on_screen_added(self, screen: Any) -> None:
+        self._connect_screen_geometry_signal(screen)
+        self._resnap_pinned_window()
+
+    def _on_screen_removed(self, screen: Any) -> None:
+        if self._pinned_screen is screen:
+            self._pinned_screen = None
+        self._resnap_pinned_window()
+
+    def _screen_for_window_center(self) -> Any:
+        screens = list(QGuiApplication.screens())
+        if not screens:
+            return None
+        center = self.frameGeometry().center()
+        if self._pinned_screen in screens:
+            geometry = self._pinned_screen.availableGeometry()
+            if geometry.contains(center):
+                return self._pinned_screen
+        for screen in screens:
+            if screen.availableGeometry().contains(center):
+                return screen
+        primary = QGuiApplication.primaryScreen()
+        if primary in screens:
+            return primary
+        return screens[0]
+
+    def _snap_to_nearest_anchor(self) -> None:
+        if self._closing or self.drag.active or self.drag.dragged:
+            return
+        screen = self._screen_for_window_center()
+        if screen is None:
+            return
+        anchors = pin_anchors(screen.availableGeometry(), self.size())
+        _name, point = nearest_pin_anchor(QPoint(self.x(), self.y()), anchors)
+        self._pinned_screen = screen
+        self.move(point)
+
+    def _resnap_pinned_window(self) -> None:
+        if self._closing or not self.pinned or self.drag.active or self.drag.dragged:
+            return
+        self._snap_to_nearest_anchor()
+
+    def _update_pin_icon(self) -> None:
+        self.pin_icon.set_color(AURORA_VIOLET if self.pinned else AURORA_MUTED)
+
+    def toggle_pin(self) -> None:
+        self.pinned = not self.pinned
+        self._update_pin_icon()
+        if self.pinned and not self.drag.active and not self.drag.dragged:
+            self._snap_to_nearest_anchor()
+
     def toggle_mute(self) -> None:
         self.muted = not self.muted
         self.mute_icon.set_icon("volume-x" if self.muted else "volume-2")
 
     def close(self) -> None:  # type: ignore[override]
+        self._closing = True
+        for signal, callback in self._screen_connections:
+            try:
+                signal.disconnect(callback)
+            except (RuntimeError, TypeError):
+                pass
+        self._screen_connections.clear()
         self.stop_event.set()
         self._pending_notification_intents.clear()
         self._notification_flush_scheduled = False
