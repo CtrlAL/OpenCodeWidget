@@ -351,7 +351,10 @@ class DocumentationTests(unittest.TestCase):
     def test_readme_documents_the_complete_pin_contract(self) -> None:
         text = " ".join(read(README).lower().split())
         requirements = {
-            "eight anchors": r"(?:pin|закреп)[^.]{0,180}(?:8|восьм)[^.]{0,100}(?:anchor|опорн)",
+            "nearest of eight anchors": (
+                r"(?:ближайш|nearest)[^.]{0,100}"
+                r"(?:8|восьм)[^.]{0,100}(?:anchor|опорн)"
+            ),
             "four corners and four sides": (
                 r"(?:4|четыр)[^.]{0,80}(?:угл|corner)[^.]{0,100}"
                 r"(?:4|четыр)[^.]{0,80}(?:сторон|side)"
@@ -372,6 +375,11 @@ class DocumentationTests(unittest.TestCase):
                 r"(?:изменен|изменени|change)[^.]{0,120}"
                 r"(?:экран|монитор|рабоч[^.]{0,20}област|display)"
             ),
+            "pinned mode persists and re-anchors": (
+                r"(?:закрепл|pinned)[^.]{0,100}"
+                r"(?:сохраня|оста|persist)[^.]{0,120}"
+                r"(?:повторно|re[- ]?anchor|ближайш|nearest)"
+            ),
             "repeat click unpins": (
                 r"(?:повторн|second|again)[^.]{0,100}"
                 r"(?:снима|unpin|откреп)"
@@ -383,6 +391,10 @@ class DocumentationTests(unittest.TestCase):
             "no plugin session or terminal behavior changes": (
                 r"(?:плагин|plugin)[^.]{0,100}(?:сесс|session)[^.]{0,100}"
                 r"(?:терминал|terminal)[^.]{0,100}"
+                r"(?:не измен|не меня|не влияет|unchanged|no change)"
+            ),
+            "routing behavior is unchanged": (
+                r"(?:маршрут|routing|route)[^.]{0,120}"
                 r"(?:не измен|не меня|не влияет|unchanged|no change)"
             ),
         }
