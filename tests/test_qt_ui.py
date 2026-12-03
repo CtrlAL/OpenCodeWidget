@@ -783,6 +783,24 @@ class CardClickStabilityTests(QtTestCase):
 
         self.assertTrue(window.drag.active)
 
+    def test_nested_header_child_is_allowed_drag_surface(self) -> None:
+        window = widget.AuroraWindow(autostart=False)
+        self.addCleanup(window.close)
+        nested_title_child = QWidget(window.title_label)
+        nested_title_child.setObjectName("nested_title_drag_child")
+
+        with (
+            mock.patch.object(QCursor, "pos", return_value=QPoint(1, 1)),
+            mock.patch.object(
+                widget.QApplication, "widgetAt", return_value=nested_title_child
+            ),
+        ):
+            self.assertTrue(window._cursor_over_drag_surface())
+            window.eventFilter(window.title_label, self.mouse_press(100, 100))
+            window.eventFilter(window.title_label, QEvent(QEvent.Leave))
+
+        self.assertTrue(window.drag.active)
+
     def test_header_child_leave_to_button_cancels_drag(self) -> None:
         window = widget.AuroraWindow(autostart=False)
         self.addCleanup(window.close)
